@@ -15,6 +15,14 @@ Prompt-Embeddings oder einem vortrainierten Text-Encoder sowie TF-Diffusion.
 
 ## Schnellstart
 
+Wechsle vom Repository-Stamm in den [Programmordner](MInecraft%20build%20generator%20Program):
+
+```powershell
+cd '.\MInecraft build generator Program'
+```
+
+Führe die folgenden Befehle aus diesem Ordner aus.
+
 ### GUI starten
 
 ```powershell
