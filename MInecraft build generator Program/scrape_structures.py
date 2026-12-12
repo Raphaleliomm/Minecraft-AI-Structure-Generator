@@ -7,8 +7,9 @@ Unterstuetzt aktuell:
 * ``huggingface`` - Hugging-Face-Datensatz ``Hack337/Minecraft-Schematics``
                     (MIT: rohe .schem/.litematic + JSON-Blueprints)
 * ``mc_schematics`` - mc-schematics.com (Sitemap, direkte .schem-Downloads)
+* ``minecraft_pl`` - minecraft.pl (oeffentlicher Katalog, direkte .schem-Downloads)
 
-Beide Quellen liefern ein Layout, das ``dataset.py`` direkt lesen kann::
+Die Quellen liefern ein Layout, das ``dataset.py`` direkt lesen kann::
 
     <out-root>/<quelle>/
         structures_meta.jsonl      eine JSON-Zeile pro Struktur (Resume + Herkunft)
@@ -922,6 +923,42 @@ class MCSchematicsSource(BaseSource):
                 pass
 
 
+# ── minecraft.pl ─────────────────────────────────────────────────────────
+
+class MinecraftPLSource(MCSchematicsSource):
+    """Public schematic pages and direct files from minecraft.pl."""
+
+    name = "minecraft_pl"
+    label = "minecraft.pl"
+    homepage = "https://minecraft.pl"
+    license_note = "Quelle minecraft.pl; Rechte und Lizenz je Bauwerk pruefen"
+    CATALOG = f"{homepage}/en/schematics"
+    DETAIL_RE = re.compile(r'''href=["'](/(?:en/schematics|schematyki)/[^/"'?#]+)["']''', re.I)
+    FILE_RE = re.compile(r'''href=["']([^"']+\.(?:schem|schematic|litematic))(?:\?[^"']*)?["']''', re.I)
+
+    def discover(self, client: HttpClient, args: argparse.Namespace) -> list[ItemRef]:
+        robots = RobotsPolicy(client, USER_AGENT, enabled=not args.ignore_robots)
+        if not robots.allowed(self.CATALOG):
+            raise RobotsDisallowed(f"robots.txt verbietet {self.CATALOG}")
+        page = client.get_text(self.CATALOG)
+        paths = list(dict.fromkeys(self.DETAIL_RE.findall(page)))
+        print(f"  minecraft.pl: {len(paths)} Build-Seiten gefunden")
+        return [ItemRef(source_id=path.rsplit('/', 1)[-1],
+                        url=urllib.parse.urljoin(self.homepage, path), kind="detail")
+                for path in paths]
+
+    def parse_product(self, page_html: str, page_url: str) -> dict[str, str]:
+        parsed = super().parse_product(page_html, page_url)
+        match = self.FILE_RE.search(page_html)
+        parsed["download_url"] = (urllib.parse.urljoin(page_url, html_module.unescape(match.group(1)))
+                                  if match else "")
+        author = re.search(r'<strong\b[^>]*>\s*(?:author|autor)\s*:\s*</strong>\s*<a\b[^>]*>(.*?)</a>',
+                           page_html, re.I | re.S)
+        if author:
+            parsed["author"] = html_to_text(author.group(1))
+        return parsed
+
+
 # ── Hugging Face (Hack337/Minecraft-Schematics) ───────────────────────────
 
 class HuggingFaceSource(BaseSource):
@@ -1148,6 +1185,7 @@ SOURCES: dict[str, type[BaseSource]] = {
     AbfielderSource.name: AbfielderSource,
     HuggingFaceSource.name: HuggingFaceSource,
     MCSchematicsSource.name: MCSchematicsSource,
+    MinecraftPLSource.name: MinecraftPLSource,
 }
 
 
@@ -1462,6 +1500,8 @@ def list_sources() -> None:
     print(f"  {'mc_schematics':12} {MCSchematicsSource.label}")
     print(f"  {'':12} {MCSchematicsSource.homepage} - Sitemap + freie .schem-Dateien")
     print(f"  {'':12} {MCSchematicsSource.license_note}\n")
+    print(f"  {'minecraft_pl':12} {MinecraftPLSource.homepage} - freie .schem-Dateien")
+    print(f"  {'':12} {MinecraftPLSource.license_note}\n")
     print("Bewusst nicht eingebaut (Login, Paywall, KI-Crawler-Verbot oder /api-Sperre):")
     print("  planetminecraft.com, mineschematic.com,")
     print("  shulkr.com, bloxelizer.com, grabcraft.com")

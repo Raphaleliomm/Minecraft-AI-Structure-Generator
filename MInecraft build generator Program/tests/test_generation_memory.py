@@ -121,7 +121,7 @@ def test_transformer_generation_attention_is_the_limit():
     passt das nicht in 5,1 GiB, also meldet der Plan das statt abzustuerzen.
     """
     attn, rest = transformer_generation_bytes(REAL_GRID, 1, REAL_VOCAB, 192, 6, 5, 768, window_size=0)
-    assert attn >= 120 * GIB  # 5 Layer * 24 GiB, plus Text-Attention
+    assert attn == 48 * GIB  # 24 GiB plus eine temporaere Kopie, ohne Autograd
     train_attn, _, _ = transformer_estimates(REAL_GRID, 1, REAL_VOCAB, 192, 6, 5, 768, window_size=0)
     assert attn < train_attn                            # Training haelt Kopien
     plan = plan_generation(REAL_GRID, REAL_VOCAB, device=None,
@@ -135,6 +135,18 @@ def test_transformer_generation_attention_is_the_limit():
     assert plan_generation((16, 16, 16), 253, device=None,
                            activation_bytes=attn16 + rest16,
                            budget_bytes=int(5.1 * GIB)).fits
+
+
+def test_cpu_generation_counts_one_shifted_layer_at_peak():
+    # 32^3 DiT on CPU used to fail before generation with >4 GiB attributed
+    # to the 14 sequential layers, despite inference releasing each in turn.
+    args = (REAL_GRID, 1, REAL_VOCAB, 128, 4)
+    attn, rest = transformer_generation_bytes(*args, 14, 384, window_size=8)
+    assert attn == 2 * 4 * (40 ** 3) * (8 ** 3) * 4
+    assert attn == transformer_generation_bytes(*args, 2, 384, window_size=8)[0]
+    plan = plan_generation(REAL_GRID, REAL_VOCAB, device=torch.device("cpu"),
+                           activation_bytes=attn + rest)
+    assert plan.fits and plan.chunked
 
 
 # ─── Numerik: Chunking darf das Sampling nicht veraendern ───

@@ -818,21 +818,28 @@ def transformer_generation_bytes(grid_size: Tuple[int, int, int], batch_size: in
                                  recurrent_depth: int = 1) -> Tuple[int, int]:
     """(Attention-Bytes, Rest) fuer einen Vorwaerts-Lauf des VoxelTransformers.
 
-    Wie :func:`transformer_estimates`, aber ohne Trainings-Zuschlaege: nur *eine*
-    Score-Matrix je Layer (kein Backward, keine transiente Kopie) und nur die
-    Gewichte (keine Gradienten, keine Adam-Zustaende).
+    Ohne Autograd bleiben die Attention-Matrizen voriger Schichten nicht im
+    Speicher. Plane den groessten einzelnen Layer samt temporaerer Kopie und
+    Padding der verschobenen Fenster, aber die Gewichte aller Schichten.
     """
     voxels = voxel_count(grid_size)
-    attention_layers = (max(1, int(recurrent_depth)) if recurrent_depth > 1
-                        else max(1, int(num_layers)))
-    attn = (local_window_attention_bytes(grid_size, batch_size, nhead,
-                                         window_size, item_bytes)
-            + attention_bytes(batch_size, nhead, voxels,
-                              GENERATION_CONTEXT_TOKENS, item_bytes)) * attention_layers
+    padded = voxels
+    window_tokens = voxels
+    if window_size > 0:
+        # _partition_local_windows pads the shifted layer on both sides.
+        depth = recurrent_depth if recurrent_depth > 1 else num_layers
+        shift = window_size // 2 if depth > 1 else 0
+        padded = 1
+        for side in grid_size:
+            padded *= ((int(side) + shift + window_size - 1) // window_size) * window_size
+        window_tokens = window_size ** 3
+    attn = 2 * attention_bytes(batch_size, nhead, padded,
+                                max(window_tokens, GENERATION_CONTEXT_TOKENS), item_bytes)
     embeddings = ((block_vocab_size + 1) * d_model + voxels * d_model + 2 * d_model) * 4
     parameter_layers = 1 if recurrent_depth > 1 else max(1, int(num_layers))
     states = _transformer_layer_bytes(d_model, parameter_layers, dim_feedforward) + embeddings
-    sequence = max(1, int(batch_size)) * voxels * d_model * item_bytes
+    # Residuals, projections and the intermediate feed-forward representation.
+    sequence = max(1, int(batch_size)) * padded * (6 * d_model + dim_feedforward) * item_bytes
     return int(attn), int(states + sequence)
 
 

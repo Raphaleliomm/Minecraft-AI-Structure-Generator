@@ -110,6 +110,9 @@ class FrozenTransformerEncoder(nn.Module):
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float32,
         compile_model: bool = False,
+        *,
+        model_dir: str | None = None,
+        local_files_only: bool = False,
     ):
         super().__init__()
         if model_name not in MODEL_TO_ID:
@@ -123,11 +126,14 @@ class FrozenTransformerEncoder(nn.Module):
         self.device = torch.device(device)
         self.dtype = dtype
 
-        logger.info(f"Loading {model_name} ({self.hf_id})...")
+        source = model_dir or self.hf_id
+        local_files_only = local_files_only or model_dir is not None
+        logger.info(f"Loading {model_name} ({source})...")
 
         # Load tokenizer (with padding)
         self.tokenizer = AutoTokenizer.from_pretrained(
-            self.hf_id,
+            source,
+            local_files_only=local_files_only,
             use_fast=True,
             padding_side="right",
         )
@@ -141,16 +147,20 @@ class FrozenTransformerEncoder(nn.Module):
         # weiterhin explizit - siehe app/main_app.py.
         load_dtype = dtype
         common_kwargs = dict(
+            local_files_only=local_files_only,
             device_map=None,
             torch_dtype=load_dtype,
             low_cpu_mem_usage=True,
             output_hidden_states=False,
         )
+        if self.device.type == "xla":
+            # Eager attention avoids accelerator-dependent FlashAttention dispatch.
+            common_kwargs["attn_implementation"] = "eager"
 
         if self.model_type == "encoder":
-            self.model = T5EncoderModel.from_pretrained(self.hf_id, **common_kwargs)
+            self.model = T5EncoderModel.from_pretrained(source, **common_kwargs)
         else:
-            self.model = AutoModelForCausalLM.from_pretrained(self.hf_id, **common_kwargs)
+            self.model = AutoModelForCausalLM.from_pretrained(source, **common_kwargs)
             # For decoder models we only need the base transformer, not the LM head.
             if hasattr(self.model, "model") and hasattr(self.model.model, "embed_tokens"):
                 self.transformer = self.model.model
@@ -247,6 +257,7 @@ class FrozenTransformerEncoder(nn.Module):
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 output_hidden_states=False,
+                use_cache=False,
             )
             last_hidden = outputs.last_hidden_state
 

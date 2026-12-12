@@ -1,0 +1,4 @@
+# Offline PC16 CLI and bundle installer. No Transformers or GUI modules required.
+torch>=2.6.0
+numpy>=1.24.0
+nbtlib>=2.0.4

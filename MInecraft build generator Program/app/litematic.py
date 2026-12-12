@@ -117,7 +117,7 @@ def _region_bounds(region: Any) -> tuple[list[int], list[int]]:
     return minimum, dims
 
 
-def _decode_region_ids(region: Any) -> "np.ndarray":
+def _decode_region_ids(region: Any, sub_version: int | None = None) -> "np.ndarray":
     """Palette-Indizes einer Region als ``(sizeY, sizeZ, sizeX)``-Array.
 
     Litematica hat zwei Pack-Varianten:
@@ -143,7 +143,10 @@ def _decode_region_ids(region: Any) -> "np.ndarray":
     raw = np.asarray(region["BlockStates"], dtype=np.uint64).reshape(-1)
     padded_longs = math.ceil(volume / values_per_long)
     contiguous_longs = math.ceil(volume * bits / 64)
-    if raw.size >= padded_longs:
+    if padded_longs == contiguous_longs and raw.size == contiguous_longs and sub_version is not None:
+        # Gleiche Laengen koennen trotzdem unterschiedliche Bitpositionen haben.
+        padded = sub_version < 1
+    elif raw.size >= padded_longs:
         padded = True
     elif raw.size >= contiguous_longs:
         padded = False
@@ -171,6 +174,8 @@ def _decode_region_ids(region: Any) -> "np.ndarray":
             values[straddle] |= high << (64 - shift[straddle]).astype(np.uint64)
         flat = (values & np.uint64(mask)).astype(np.uint32)
 
+    if np.any(flat >= len(palette)):
+        raise StructureConversionError("BlockStates enthaelt ungueltige Palette-Indizes")
     return flat.reshape(size[1], size[2], size[0])
 
 
@@ -292,7 +297,8 @@ def load_litematic(
 
     for region in regions.values():
         region_min, dims = _region_bounds(region)
-        ids = _decode_region_ids(region)
+        sub_version = int(root["SubVersion"]) if "SubVersion" in root else None
+        ids = _decode_region_ids(region, sub_version=sub_version)
         names = _palette_names(region.get("BlockStatePalette") or [])
         mapping = np.empty(len(names), dtype=np.int32)
         for index, name in enumerate(names):
@@ -419,7 +425,8 @@ def write_sponge_schem(
 
     wrapped = T.Compound({"Schematic": root})
     buffer = io.BytesIO()
-    File({"": wrapped}).write(buffer)
+    # nbtlib 2.x already treats File as the unnamed root, as in save_schem.
+    File({"": wrapped} if hasattr(File, "root") else wrapped).write(buffer)
     raw = buffer.getvalue()
 
     template = path.with_name(path.name + ".part")

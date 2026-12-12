@@ -133,6 +133,8 @@ TRANSLATIONS = {
     "epochs": {"en": "Epochs:", "de": "Epochen:"},
     "batch_size": {"en": "Batch Size:", "de": "Batch Size:"},
     "learning_rate": {"en": "Learning Rate:", "de": "Learning Rate:"},
+    "dit_lr_schedule": {"en": "LR schedule:", "de": "Lernratenverlauf:"},
+    "dit_cache_progress": {"en": "Preparing prompt embeddings: {done}/{total}", "de": "Prompt-Embeddings vorbereiten: {done}/{total}"},
     "aug_diversity": {"en": "Shift/Rotation Diversity:", "de": "Verschiebe-/Rotations-Vielfalt:"},
     "allow_vertical": {"en": "Allow upward movement", "de": "Nach oben bewegen erlauben"},
     "air_weight": {"en": "Air Weight (50-100):", "de": "Luft-Gewicht (50-100):"},

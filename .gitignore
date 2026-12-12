@@ -24,6 +24,7 @@ builds_meta.jsonl
 
 # --- Scraper-/Arbeitsartefakte ---------------------------------------------
 .tmp_scrape/
+/.tmp/
 
 # --- Python / Tests ---------------------------------------------------------
 __pycache__/

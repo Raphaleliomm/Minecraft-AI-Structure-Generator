@@ -1,6 +1,9 @@
 __pycache__/
 .pytest_cache/
 .tmp/
+.venv-pc/
+/dit_pc16.zip
+/Minecraft-PC16-Windows.zip
 pytest-cache-files-*/
 runs/
 test_outputs/

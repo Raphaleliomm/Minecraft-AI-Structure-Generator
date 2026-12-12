@@ -869,7 +869,6 @@ def save_schem(path: str | Path, token_grid: torch.Tensor, id_to_block: list[str
     used by the GUI export button and silently mirrored east/west and north/south.)
     """
     import gzip as gzip_mod
-    import io
 
     path = Path(path)
     grid = token_grid.detach().cpu().long()
@@ -977,22 +976,17 @@ def save_schem(path: str | Path, token_grid: torch.Tensor, id_to_block: list[str
         "Blocks": blocks_compound,
     })
 
-    # nbtlib v1.12.1 hat Bug mit gzipped=True -> selbst gzippen
-    import tempfile
+    # WorldEdit reads root["Schematic"]. In nbtlib 1.x the unnamed root
+    # needs a dict key, while File in 2.x already represents that root.
     wrapped = T.Compound({"Schematic": root})
+    nbt = File({"": wrapped} if hasattr(File, "root") else wrapped)
     tmp = path.with_suffix(path.suffix + '.tmp')
     try:
-        File({"": wrapped}).save(str(tmp), gzipped=False)
-        with open(tmp, 'rb') as fin:
-            raw_nbt = fin.read()
-        with gzip_mod.open(path, 'wb') as fout:
-            fout.write(raw_nbt)
+        with gzip_mod.open(tmp, 'wb') as fout:
+            nbt.write(fout)
+        tmp.replace(path)
     finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except PermissionError:
-                pass
+        tmp.unlink(missing_ok=True)
 
     return lost_blocks
 
@@ -1142,7 +1136,7 @@ class VoxelTokenizer:
     def save(self, path: str | Path) -> None:
         data = {
             "block_to_id": self.block_to_id,
-            "block_entity_types": list(getattr(self, 'block_entity_types', set())),
+            "block_entity_types": sorted(getattr(self, 'block_entity_types', set())),
         }
         Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -1180,6 +1174,9 @@ class PromptTokenizer:
 
     def encode(self, prompt: str) -> torch.Tensor:
         ids = [self.token_to_id.get(tok, 1) for tok in self.split(prompt)[:self.max_length]]
+        # A completely masked memory has no valid cross-attention keys.
+        if not ids and self.max_length > 0:
+            ids = [self.token_to_id["<unk>"]]
         ids.extend([0] * (self.max_length - len(ids)))
         return torch.tensor(ids, dtype=torch.long)
 
@@ -1462,12 +1459,14 @@ class MultiSourceSchematicDataset(Dataset):
                  hidden_lengths: torch.Tensor | None = None,
                  encoded_cache_size: int = 1024,
                  schematic_cache_voxels: int = DEFAULT_SCHEMATIC_CACHE_VOXELS,
-                 progress_callback: Callable[[int, int], None] | None = None):
+                 progress_callback: Callable[[int, int], None] | None = None,
+                 *, raw_examples: list[tuple[Path, str, Path]] | None = None):
         self.structure_block_weight = max(1.0, float(structure_block_weight))
         self.air_weight_factor = max(1.0, float(air_weight_factor))
         self._set_hidden_states(hidden_states, attention_masks, hidden_lengths)
         self.hidden_index = hidden_index  # maps each example to a row index in hidden_states
-        raw_examples = discover_examples_many(data_dirs)
+        if raw_examples is None:
+            raw_examples = discover_examples_many(data_dirs)
         if not raw_examples:
             raise ValueError("No .schem/.schematic examples with prompts found")
         total_examples = len(raw_examples)
@@ -1505,6 +1504,7 @@ class MultiSourceSchematicDataset(Dataset):
                 continue
 
             schematic_index = self._schematic_by_path.get(resolved)
+            new_schematic = schematic_index is None
             if schematic_index is None:
                 try:
                     # Laedt die Struktur und prueft die Groesse anhand des
@@ -1525,8 +1525,6 @@ class MultiSourceSchematicDataset(Dataset):
                     continue
                 schematic_index = self.schematics.add(path, schematic)
                 self._schematic_by_path[resolved] = schematic_index
-                if build_tokenizer:
-                    self.voxel_tokenizer.observe(schematic)
             else:
                 schematic = self.schematics[schematic_index]
 
@@ -1555,6 +1553,9 @@ class MultiSourceSchematicDataset(Dataset):
             if not transforms:
                 self.skipped_examples.append(path)
                 continue
+
+            if build_tokenizer and new_schematic:
+                self.voxel_tokenizer.observe(schematic)
 
             if resolved not in self._category_by_path:
                 self._category_by_path[resolved] = len(self._category_by_path)

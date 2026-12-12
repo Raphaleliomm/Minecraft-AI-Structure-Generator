@@ -15,25 +15,111 @@ Prompt-Embeddings oder einem vortrainierten Text-Encoder sowie TF-Diffusion.
 
 ## Schnellstart
 
+### Auf dem eigenen PC generieren
+
+**PC16** ist ein experimentelles DiT für kleine Bauwerke bis 16 × 16 × 16 Blöcke.
+Es hat eigene Text-Embeddings. Zur Generierung genügen CPU, Python und das
+Modellpaket. Trainingsdaten, Kaggle-Zugang und ein separater Textencoder entfallen.
+Die Gewichte sind **nicht im Git-Checkout**. Für diesen Ablauf brauchst du
+`dit_pc16.zip` aus einem abgeschlossenen PC16-Lauf. Aktuell gibt es keinen
+öffentlichen Download. Verwende nur ein Paket aus vertrauenswürdiger Quelle.
+
+**Windows mit Python 3.12** – Lege `dit_pc16.zip` neben `start_pc.bat` und
+öffne den Starter per Doppelklick. Bei fehlenden Paketen bietet er die lokale
+Installation in `.venv-pc` an. Das Bauwerk landet im Ordner `exports`.
+Mit `python build_pc_client.py` lässt sich der Programmteil für einen zweiten
+PC separat als ZIP verpacken. Er enthält weder Gewichte noch Trainingsdaten.
+
+Öffne PowerShell im geklonten Repository und wechsle in den Programmordner.
+Alle weiteren Befehle in dieser Datei setzen diesen Ordner voraus.
+
+```powershell
+Set-Location '.\MInecraft build generator Program'
+python -m pip install -r requirements-pc.txt
+python -m app.pc_bundle install "$HOME\Downloads\dit_pc16.zip"
+python generate.py "small wooden house" --run-dir runs/dit_pc16 --offline --device cpu --seed 42 --output house.schem
+```
+
+Zur Installation wird die ZIP geprüft und unter `runs/dit_pc16/` abgelegt.
+Ein vorhandenes Modell bleibt erhalten. Mit `--sha256 <Prüfsumme>` kannst du
+die ZIP zusätzlich gegen einen separat erhaltenen Hash prüfen. Nach der
+Installation funktioniert die Generierung offline. Für erste Versuche eignen
+sich kurze englische Beschreibungen. Das Modell verarbeitet maximal 24 Tokens
+und kennt nur Wörter aus dem Trainingsvokabular. Ein fester Seed erleichtert
+den Vergleich auf demselben Gerät.
+
 ### GUI starten
 
 ```powershell
+python -m pip install -r requirements.txt
 .\start_app.bat
 ```
 
-Oder direkt:
+Wähle für das installierte PC-Modell **DiT** und **dit_pc16**.
+Ältere Modelle mit Phi benötigen weiterhin den passenden Textencoder.
+
+### PC16 auf Kaggle trainieren
+
+Der PC16-Export läuft über `kaggle_tpu_export.py --prepared`. Der bestehende
+allgemeine Export aus der GUI erzeugt ein anderes Notebook mit GPU-Profil.
+PC16 startet auf Kaggle nur mit zugewiesener TPU und immer mit neuen Gewichten.
+Die lokale Vorbereitung benötigt weder einen Beschleuniger noch ein Modell.
+
+Im folgenden Beispiel sind `mein-konto` und der Datenordner Platzhalter.
+Für weitere Sammlungen wiederhole `--data-dir`. Die Kaggle-CLI muss für das
+eigene Konto eingerichtet sein. Verwende beim ersten Upload neue, freie IDs.
 
 ```powershell
-python -m app.main_app
+python -m app.pc_prepare --data-dir "..\Trainingsdaten\Meine Sammlung" --output exports/pc16-data
+python kaggle_tpu_export.py --prepared exports/pc16-data --output exports/pc16 --data-id mein-konto/minecraft-pc16-data --kernel-id mein-konto/minecraft-dit-pc16-tpu --epochs 16
+kaggle datasets create -p (Resolve-Path exports/pc16/data-upload).Path
+kaggle datasets status mein-konto/minecraft-pc16-data
 ```
 
-### Bauwerk generieren (Kommandozeile)
+Sobald der private Datensatz bereit ist, starte das private Notebook.
 
 ```powershell
-python generate.py "small medieval wooden cottage with stone foundation" --run-dir runs/voxel_transformer --output generated.schem
+kaggle kernels push -p (Resolve-Path exports/pc16).Path --accelerator TpuV5E8
+kaggle kernels status mein-konto/minecraft-dit-pc16-tpu
 ```
 
-### Training
+Für die erste Notebook-Version prüft dieser Befehl alle zwei Minuten bis zu
+24 Stunden lang den Status und installiert den besten Checkpoint. Bei späteren Läufen setze die von Kaggle
+beim Push gemeldete Versionsnummer ein. Ohne `--wait` endet der Befehl bei
+einem laufenden Job nach der Statusausgabe. Der Download bleibt neben dem
+Notebook im Unterordner `result-v1` erhalten. Der optionale Parameter
+`--example` erzeugt dort nach der Installation eine `example.schem` auf der CPU.
+
+```powershell
+python kaggle_pc_result.py exports/pc16 --version 1 --wait --example "small wooden house"
+```
+
+Alternativ kannst du die Dateien nach erfolgreichem Abschluss separat herunterladen.
+
+```powershell
+kaggle kernels output mein-konto/minecraft-dit-pc16-tpu -p exports/pc16-result --file-pattern '(dit_pc16\.zip|metrics\.json|data_report\.json)$'
+python -m app.pc_bundle install exports/pc16-result/dit_pc16.zip
+```
+
+Die Vorbereitung schließt PhantomMarket und `in progress` aus. Sie nimmt
+Dateien mit höchstens 16 Blöcken pro Achse und mindestens 16 belegten
+Voxeln auf. Identische Gitter bleiben bei der Aufteilung zusammen. Rund 5 %
+der Strukturen sind für die Validierung reserviert. Beide Vokabulare entstehen
+nur aus Trainingsbeispielen. Die Palette umfasst maximal 1.024 Blockzustände
+inklusive Luft. `data_report.json` zählt die ersetzten seltenen Zustände.
+
+Das Notebook enthält den exportierten Python-Code und prüft die SHA-256-Werte
+aller vier Eingabedateien. Bei Codeänderungen genügt ein erneuter Export und
+Notebook-Push. Bei Datenänderungen aktualisiere auch die Dataset-Version.
+Die Messwerte in `metrics.json` umfassen den Fehler auf maskierten Voxeln,
+die räumliche Überlappung belegter Blöcke (IoU), die Trefferquote für exakte
+Block-IDs an belegten Positionen und den Fehleranstieg bei vertauschten
+Prompts. Positive Werte für `shuffled_minus_matched_ce` sprechen für einen
+Einfluss des Prompts. Prüfe zusätzlich generierte Bauwerke in der Vorschau.
+Die ZIP enthält die Gewichte der Epoche mit dem niedrigsten Validierungsfehler,
+beide Vokabulare und ein Manifest.
+
+### Sonstige Trainingsprofile
 
 ```powershell
 python train.py --data-dir "..\Trainingsdaten\Trainingsdaten good thoroughly analyzed" --model-size 16 --epochs 10 --lr 1.5e-3
@@ -68,6 +154,12 @@ verwendet (rekursiv, also auch verschachtelte Datensätze).
 ├── scrape_all.bat                # Starter für den Volllauf (resume-fähig)
 ├── validate_schematics.py        # Validierung von .schem-Dateien (ohne nbtlib)
 ├── kaggle_export.py              # Export für Kaggle-Notebooks
+├── kaggle_tpu_export.py          # TPU-Export für PC16 und ältere Phi-Modelle
+├── kaggle_pc_result.py           # Version, Ergebnisse und Modellpaket prüfen
+├── app/pc_prepare.py             # Datenaufbereitung und Aufteilung nach Bauwerk
+├── app/pc_tpu.py                 # PC16-Training und Validierung auf TPU
+├── app/pc_bundle.py              # Modell-ZIP erstellen, prüfen und installieren
+├── requirements-pc.txt           # Nur die Abhängigkeiten der PC16-CLI
 ├── config.json                   # GUI-Konfiguration
 ├── requirements.txt              # Python-Abhängigkeiten
 ├── start_app.bat                 # GUI-Starter

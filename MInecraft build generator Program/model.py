@@ -55,7 +55,7 @@ class LocalWindowDecoderLayer(nn.Module):
 
     def __init__(self, d_model: int, nhead: int, dim_feedforward: int,
                  dropout: float, window_size: int, tread_ratio: float = 0.25,
-                 ssa_topk: int = 16):
+                 ssa_topk: int = 16, ssa_normalize: bool = True):
         super().__init__()
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout,
                                                batch_first=True)
@@ -74,6 +74,12 @@ class LocalWindowDecoderLayer(nn.Module):
         self.window_size = max(0, int(window_size))
         self.tread_ratio = min(0.75, max(0.0, float(tread_ratio)))
         self.ssa_topk = max(0, int(ssa_topk))
+        self.ssa_normalize = bool(ssa_normalize)
+        # The summary context is a retrieval side channel. Backpropagating
+        # through its normalization can amplify a low-variance summary by
+        # 1/sqrt(eps) at EACH decoder layer, despite bounded forward values.
+        # Keep the forward context and the local residual gradient intact.
+        self.ssa_detach_context = True
         self.norm_first = True
 
     def _run_window_tokens(self, windows: torch.Tensor, memory: torch.Tensor,
@@ -115,7 +121,8 @@ class LocalWindowDecoderLayer(nn.Module):
             return windows.scatter(1, indices.unsqueeze(-1).expand_as(active), active)
         return active
 
-    def _spatial_sparse_attention(self, windows: torch.Tensor, meta) -> torch.Tensor:
+    def _spatial_sparse_attention(self, windows: torch.Tensor, meta,
+                                  window_padding: torch.Tensor | None = None) -> torch.Tensor:
         """Lightweight SSA-style global context over spatial window summaries.
 
         Content similarity selects a small set of other 3D windows per window;
@@ -127,7 +134,11 @@ class LocalWindowDecoderLayer(nn.Module):
         if self.ssa_topk <= 0 or count <= 1:
             return windows
         tokens = windows.reshape(batch, count, win ** 3, channels)
-        summary = tokens.mean(dim=2)
+        if self.ssa_normalize and window_padding is not None:
+            valid = (~window_padding).reshape(batch, count, win ** 3, 1)
+            summary = (tokens * valid).sum(dim=2) / valid.sum(dim=2).clamp_min(1)
+        else:
+            summary = tokens.mean(dim=2)
         normalized = F.normalize(summary.float(), dim=-1)
         scores = torch.matmul(normalized, normalized.transpose(1, 2))
         coords = torch.stack(torch.meshgrid(
@@ -142,9 +153,20 @@ class LocalWindowDecoderLayer(nn.Module):
         neighbors = scores.topk(k, dim=-1).indices
         expanded = summary.unsqueeze(1).expand(-1, count, -1, -1)
         selected = expanded.gather(2, neighbors.unsqueeze(-1).expand(-1, -1, -1, channels)).float()
-        weights = torch.softmax(
-            (summary.float().unsqueeze(2) * selected).sum(dim=-1) / math.sqrt(channels), dim=-1)
+        if self.ssa_normalize:
+            normalized_selected = F.normalize(selected, dim=-1)
+            logits = (normalized.unsqueeze(2) * normalized_selected).sum(dim=-1) * math.sqrt(channels)
+        else:
+            logits = (summary.float().unsqueeze(2) * selected).sum(dim=-1) / math.sqrt(channels)
+        weights = torch.softmax(logits, dim=-1)
         context = (weights.unsqueeze(-1) * selected).sum(dim=2)
+        if self.ssa_normalize:
+            # A raw summary fed back into each layer doubles a spatially shared
+            # signal at every depth. Bound this residual independently of the
+            # current activation magnitude to avoid exponential amplification.
+            context = F.layer_norm(context, (channels,)) * 0.1
+            if self.ssa_detach_context:
+                context = context.detach()
         return (tokens + context.to(tokens.dtype).unsqueeze(2)).reshape_as(windows)
 
     def forward(self, target: torch.Tensor, memory: torch.Tensor,
@@ -169,7 +191,7 @@ class LocalWindowDecoderLayer(nn.Module):
             ).reshape(windows.shape[0], -1)
         windows = self._run_window_tokens(windows, memory_per_window, memory_mask,
                                           window_padding)
-        windows = self._spatial_sparse_attention(windows, meta)
+        windows = self._spatial_sparse_attention(windows, meta, window_padding)
         result = _merge_local_windows(windows, meta).reshape(batch, voxels, channels)
         return result
 
@@ -183,7 +205,7 @@ class LocalWindowDecoder(nn.Module):
             layer if i == 0 else LocalWindowDecoderLayer(
                 layer.self_attn.embed_dim, layer.self_attn.num_heads,
                 layer.linear1.out_features, layer.dropout.p, layer.window_size,
-                layer.tread_ratio, layer.ssa_topk
+                layer.tread_ratio, layer.ssa_topk, layer.ssa_normalize
             ) for i in range(max(1, int(num_layers)))
         ])
 
@@ -345,6 +367,8 @@ class VoxelTransformer(nn.Module):
         tread_ratio: float = 0.25,
         ssa_topk: int = 16,
         voxel_mask_ratio: float = 0.65,
+        diffusion_steps: int = 0,
+        ssa_normalize: bool = True,
     ):
         super().__init__()
         self.grid_size = grid_size
@@ -354,7 +378,12 @@ class VoxelTransformer(nn.Module):
         self.window_size = max(0, int(window_size))
         self.tread_ratio = min(0.75, max(0.0, float(tread_ratio)))
         self.ssa_topk = max(0, int(ssa_topk))
+        self.ssa_normalize = bool(ssa_normalize)
         self.voxel_mask_ratio = min(0.95, max(0.0, float(voxel_mask_ratio)))
+        self.diffusion_steps = max(0, int(diffusion_steps))
+        self.time_embedding = (nn.Sequential(nn.Linear(1, d_model), nn.SiLU(),
+                                             nn.Linear(d_model, d_model))
+                               if self.diffusion_steps else None)
 
         self.text_encoder_name = text_encoder_name or ""
         self.text_input_dim = max(0, int(text_input_dim))
@@ -372,7 +401,7 @@ class VoxelTransformer(nn.Module):
         layer = LocalWindowDecoderLayer(
             d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward,
             dropout=dropout, window_size=self.window_size,
-            tread_ratio=self.tread_ratio, ssa_topk=self.ssa_topk,
+            tread_ratio=self.tread_ratio, ssa_topk=self.ssa_topk, ssa_normalize=self.ssa_normalize,
         )
         self.recurrent_depth = max(1, int(recurrent_depth))
         self.decoder = LocalWindowDecoder(layer, num_layers=num_layers) if self.recurrent_depth == 1 else None
@@ -418,9 +447,12 @@ class VoxelTransformer(nn.Module):
 
     def forward(self, prompt_ids: torch.Tensor | None = None,
                 prompt_embeddings: torch.Tensor | None = None,
-                prompt_attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+                prompt_attention_mask: torch.Tensor | None = None,
+                noisy_ids: torch.Tensor | None = None,
+                diffusion_time: torch.Tensor | None = None) -> torch.Tensor:
         """Generate voxel logits from learned token IDs or external text features."""
-        return self.output(self.decoded(prompt_ids, prompt_embeddings, prompt_attention_mask))
+        return self.output(self.decoded(prompt_ids, prompt_embeddings, prompt_attention_mask,
+                                        noisy_ids, diffusion_time))
 
     def backward_weighted_loss(
         self, target_ids: torch.Tensor, weight_per_token: torch.Tensor,
@@ -428,12 +460,34 @@ class VoxelTransformer(nn.Module):
         prompt_ids: torch.Tensor | None = None,
         prompt_embeddings: torch.Tensor | None = None,
         prompt_attention_mask: torch.Tensor | None = None,
+        scaler=None,
+        diffusion_mask: torch.Tensor | None = None,
+        diffusion_time: torch.Tensor | None = None,
     ) -> float:
         """Backpropagate weighted voxel CE in chunks to bound output-logit memory."""
-        decoded = self.decoded(prompt_ids, prompt_embeddings, prompt_attention_mask)
+        batch = target_ids.shape[0]
+        targets = self.safe_clamp_target(target_ids.reshape(batch, self.num_voxels))
+        if self.diffusion_steps:
+            if diffusion_mask is None and diffusion_time is None:
+                t = torch.randint(1, self.diffusion_steps + 1, (batch,), device=targets.device)
+                diffusion_time = t.float() / self.diffusion_steps
+                masked = torch.rand(targets.shape, device=targets.device) < diffusion_time.unsqueeze(1)
+                masked[:, 0] |= ~masked.any(dim=1)
+            elif diffusion_mask is not None and diffusion_time is not None:
+                masked = diffusion_mask.to(device=targets.device, dtype=torch.bool).reshape_as(targets)
+                diffusion_time = diffusion_time.to(device=targets.device, dtype=torch.float32).reshape(batch)
+            else:
+                raise ValueError('Diffusion mask and time must be provided together')
+            noisy = targets.masked_fill(masked, self.start_token_id)
+            decoded = self.decoded(prompt_ids, prompt_embeddings, prompt_attention_mask,
+                                   noisy, diffusion_time)
+        else:
+            masked = None
+            decoded = self.decoded(prompt_ids, prompt_embeddings, prompt_attention_mask)
         batch, voxels, _ = decoded.shape
-        targets = self.safe_clamp_target(target_ids.reshape(batch, voxels))
         weights = weight_per_token.reshape(batch, voxels)
+        if masked is not None:
+            weights = weights * masked
         denominator = weights.sum().clamp_min(1.0)
         # Voxel-aware masking: retain every non-air target and randomly mask a
         # fraction of air targets. Importance correction keeps the weighted
@@ -465,8 +519,11 @@ class VoxelTransformer(nn.Module):
             )
             chunk_weights = chunk_weights.reshape(-1)[selected]
             loss = (nll * chunk_weights).sum() / denominator
+            scaled_loss = loss * float(grad_scale)
+            if scaler is not None:
+                scaled_loss = scaler.scale(scaled_loss)
             gradients = torch.autograd.grad(
-                loss * float(grad_scale),
+                scaled_loss,
                 (chunk_features, *output_parameters),
                 retain_graph=False,
                 allow_unused=True,
@@ -487,7 +544,9 @@ class VoxelTransformer(nn.Module):
 
     def decoded(self, prompt_ids: torch.Tensor | None = None,
                 prompt_embeddings: torch.Tensor | None = None,
-                prompt_attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+                prompt_attention_mask: torch.Tensor | None = None,
+                noisy_ids: torch.Tensor | None = None,
+                diffusion_time: torch.Tensor | None = None) -> torch.Tensor:
         """Decoder output ``[batch, Voxel, d_model]`` (shared by forward/generate)."""
         if (prompt_ids is None) == (prompt_embeddings is None):
             raise ValueError("Provide exactly one of prompt_ids or prompt_embeddings")
@@ -511,8 +570,13 @@ class VoxelTransformer(nn.Module):
 
         # Prepare target sequence: all start tokens + position embeddings
         positions = torch.arange(self.num_voxels, device=device).unsqueeze(0).expand(batch, -1)
-        token_ids = torch.full((batch, self.num_voxels), self.start_token_id, device=device)
+        token_ids = (torch.full((batch, self.num_voxels), self.start_token_id, device=device)
+                     if noisy_ids is None else noisy_ids.reshape(batch, self.num_voxels))
         target = self.block_embedding(token_ids) + self.position_embedding(positions)
+        if self.diffusion_steps:
+            if diffusion_time is None:
+                raise ValueError('Diffusion model requires a timestep')
+            target = target + self.time_embedding(diffusion_time.to(dtype=target.dtype).reshape(batch, 1)).unsqueeze(1)
         target = self.target_norm(target)
 
         if self.decoder is not None:
@@ -581,6 +645,7 @@ class VoxelTransformer(nn.Module):
         chunk_voxels: int | None = None,
         prompt_embeddings: torch.Tensor | None = None,
         prompt_attention_mask: torch.Tensor | None = None,
+        num_steps: int | None = None,
     ) -> torch.Tensor:
         """Generate in a single pass; ``chunk_voxels`` limits the logits memory."""
         self.eval()
@@ -589,6 +654,31 @@ class VoxelTransformer(nn.Module):
         device = prompt_ids.device if prompt_ids is not None else prompt_embeddings.device
         batch = prompt_ids.shape[0] if prompt_ids is not None else prompt_embeddings.shape[0]
         tokens = torch.empty((batch, self.num_voxels), dtype=torch.long, device=device)
+
+        if self.diffusion_steps:
+            steps = max(1, min(int(num_steps or self.diffusion_steps), self.diffusion_steps))
+            tokens.fill_(self.start_token_id)
+            for step in range(steps, 0, -1):
+                time = torch.full((batch,), step / steps, device=device)
+                decoded = self.decoded(prompt_ids, prompt_embeddings, prompt_attention_mask, tokens, time)
+                reveal = tokens.eq(self.start_token_id) & (torch.rand(tokens.shape, device=device) < (1.0 / step))
+                chunk = self.num_voxels if not chunk_voxels else max(1, int(chunk_voxels))
+                for start in range(0, self.num_voxels, chunk):
+                    end = min(start + chunk, self.num_voxels)
+                    selected = reveal[:, start:end]
+                    if not selected.any():
+                        continue
+                    logits = self.output(decoded[:, start:end][selected])
+                    if temperature > 0:
+                        logits = logits / temperature
+                        k = min(top_k, logits.shape[-1]) if top_k > 0 else 0
+                        if k:
+                            logits = logits.masked_fill(logits < logits.topk(k, dim=-1).values[:, -1:], float('-inf'))
+                        values = torch.multinomial(torch.softmax(logits, dim=-1), 1).squeeze(-1)
+                    else:
+                        values = logits.argmax(dim=-1)
+                    tokens[:, start:end][selected] = values
+            return tokens.view(batch, *self.grid_size)
 
         for start, end, logits in self.iter_output_chunks(
                 prompt_ids, chunk_voxels, prompt_embeddings, prompt_attention_mask):

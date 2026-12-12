@@ -5,6 +5,7 @@ erzeugt, das Abfielder-HTML ist ein minimales Fixture.
 """
 from __future__ import annotations
 
+import gzip
 import json
 from pathlib import Path
 
@@ -25,9 +26,38 @@ from dataset import load_schematic
 from scrape_structures import (
     AbfielderSource,
     MCSchematicsSource,
+    MinecraftPLSource,
     clean_description,
     sidecar_prompts,
 )
+
+
+def test_minecraft_pl_extracts_public_schematic_and_metadata():
+    source = MinecraftPLSource()
+    html = '''<meta property="og:title" content="Stone Cottage">
+    <meta name="description" content="A small stone house">
+    <strong>Author:</strong> <a href="https://example.com/creator">Builder</a>
+    <a href="/schematyki/files/house.schem">Download</a>'''
+    parsed = source.parse_product(html, "https://minecraft.pl/schematyki/house")
+    assert parsed["title"] == "Stone Cottage"
+    assert parsed["description"] == "A small stone house"
+    assert parsed["author"] == "Builder"
+    assert parsed["download_url"] == "https://minecraft.pl/schematyki/files/house.schem"
+
+
+def test_minecraft_pl_catalog_excludes_file_links_and_deduplicates(monkeypatch):
+    from types import SimpleNamespace
+    import scrape_structures
+
+    monkeypatch.setattr(scrape_structures, "RobotsPolicy",
+                        lambda *args, **kwargs: SimpleNamespace(allowed=lambda url: True))
+    client = SimpleNamespace(get_text=lambda url: '''
+        <a href="/schematyki/house">house</a>
+        <a href="/schematyki/house">duplicate</a>
+        <a href="/schematyki/files/house.schem">file</a>
+        <a href="/en/schematics/tower">tower</a>''')
+    refs = MinecraftPLSource().discover(client, SimpleNamespace(ignore_robots=False))
+    assert [ref.source_id for ref in refs] == ["house", "tower"]
 
 
 def _compound(values: dict) -> Compound:
@@ -162,6 +192,18 @@ def test_litematic_contiguous_packing_with_multiple_longs(tmp_path):
     assert stats.blocks == 31  # ein air-Block (id 0) in den 32 Voxeln
 
 
+@pytest.mark.parametrize("contiguous", [False, True])
+def test_litematic_packing_when_both_encodings_have_same_length(tmp_path, contiguous):
+    palette = ["minecraft:air"] + [f"minecraft:test_{i}" for i in range(5)]
+    ids = [i % len(palette) for i in range(150)]
+    source = tmp_path / "ambiguous.litematic"
+    _write_litematic(source, size=(15, 2, 5), position=(0, 0, 0),
+                     palette=palette, ids=ids, contiguous=contiguous)
+    target = tmp_path / "converted.schem"
+    litematic_to_schem(source, target)
+    assert load_schematic(target).blocks == [palette[index] for index in ids]
+
+
 def test_blueprint_conversion_writes_sponge_schem(tmp_path):
     blueprint = {
         "size": [3, 2, 2],
@@ -183,6 +225,7 @@ def test_write_schem_preserves_indices_when_air_is_missing(tmp_path):
     out = tmp_path / "no_air.schem"
     write_sponge_schem(out, grid=np.array([[[0]], [[1]]]),
                        palette=["minecraft:stone", "minecraft:dirt"])
+    assert gzip.decompress(out.read_bytes()).startswith(b"\x0a\x00\x00\x0a\x00\x09Schematic")
     assert load_schematic(out).blocks == ["minecraft:stone", "minecraft:dirt"]
 
 

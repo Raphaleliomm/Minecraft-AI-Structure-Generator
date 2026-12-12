@@ -9,6 +9,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import math
 import shutil
 import threading
 import time
@@ -42,6 +43,7 @@ from app.grad_accum import (
     accumulation_enabled,
     apply_optimizer_step,
     iter_micro_batches,
+    iter_dit_diffusion_micro_batches,
     per_sample_weight_mass,
 )
 from app.model_manager import ModelRegistry, ModelEntry
@@ -472,7 +474,7 @@ class MinecraftStructureApp(ctk.CTk):
         self.topk_label.grid(row=2, column=2, sticky="w", pady=(6, 0))
 
         self.diff_steps_label = ctk.CTkLabel(params_frame, text=self._tr("diff_steps"))
-        self.diff_steps_slider = ctk.CTkSlider(params_frame, from_=10, to=500)
+        self.diff_steps_slider = ctk.CTkSlider(params_frame, from_=1, to=500, number_of_steps=499)
         self.diff_steps_slider.set(self.config.diffusion_steps)
         self.diff_steps_value = ctk.CTkLabel(params_frame, text=f"{self.config.diffusion_steps}", width=40)
         self.diff_steps_label.grid(row=3, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
@@ -635,13 +637,13 @@ class MinecraftStructureApp(ctk.CTk):
         sep = ctk.CTkFrame(self.models_container, height=2, fg_color=("gray70", "gray30"))
         sep.grid(row=row, column=0, sticky="ew", pady=16)
         row += 1
-        # Recurrent-depth DiT models only (plain Transformer checkpoints are hidden by the registry).
+        # Diffusion Transformers and compatible legacy checkpoints.
         ctk.CTkLabel(self.models_container, text="DiT Models",
                      font=("Segoe UI", 18, "bold"), text_color="#60a5fa").grid(row=row, column=0, sticky="w", pady=(0, 8))
         row += 1
         transformers = self.model_registry.get_by_type("transformer")
         if not transformers:
-            ctk.CTkLabel(self.models_container, text="(No recurrent-depth DiT models found)",
+            ctk.CTkLabel(self.models_container, text="(No DiT models found)",
                          font=("Segoe UI", 12), text_color=("gray60", "gray50")).grid(row=row, column=0, sticky="w", pady=(0, 12))
             row += 1
         else:
@@ -669,7 +671,8 @@ class MinecraftStructureApp(ctk.CTk):
         badge_color = "#3b82f6" if entry.model_type == "transformer" else "#8b5cf6"
         if entry.model_type == "transformer_diffusion":
             badge_color = "#c084fc"
-        model_label = "DIT" if entry.model_type == "transformer" else entry.model_type.upper()
+        model_label = (("DiT" if entry.diffusion_steps else "Transformer (legacy)")
+                       if entry.model_type == "transformer" else entry.model_type.upper())
         ctk.CTkLabel(hdr, text=f" {model_label} ", font=("Segoe UI", 11, "bold"),
                      fg_color=badge_color, text_color="white", corner_radius=4, padx=8).grid(row=0, column=1, padx=4)
         meta = ctk.CTkFrame(card, fg_color="transparent")
@@ -679,7 +682,7 @@ class MinecraftStructureApp(ctk.CTk):
         bl = self._tr("blocks_label")
         if entry.model_type == "transformer":
             text_encoder_info = f"  text={entry.text_encoder_name}" if entry.text_encoder_name else "  text=learned"
-            info = (f"d_model={entry.d_model}  max depth={entry.recurrent_depth}{text_encoder_info}  "
+            info = (f"d_model={entry.d_model}  layers={entry.num_layers}{text_encoder_info}  "
                     f"MoE={entry.moe_active}/{entry.moe_experts}  heads={entry.nhead}  "
                     f"FFN={entry.dim_feedforward}  {bl}={entry.block_vocab_size}")
         elif entry.model_type == "transformer_diffusion":
@@ -719,7 +722,7 @@ class MinecraftStructureApp(ctk.CTk):
             self.status_var.set(self._tr("status_model_not_found", name=name))
             return
         if entry.model_type == "transformer":
-            if entry.recurrent_depth <= 1 and entry.moe_experts <= 0:
+            if entry.diffusion_steps <= 0 and entry.recurrent_depth <= 1 and entry.moe_experts <= 0:
                 self.status_var.set("Dieser normale Transformer ist nicht in der Generier-Auswahl")
                 return
             self.model_type = "transformer"
@@ -1052,7 +1055,7 @@ class MinecraftStructureApp(ctk.CTk):
         werden Panel, Grid und Parameter dort auf den Checkpoint gesetzt -
         gerechnet wird mit den Werten aus dem Dialog (siehe _start_train_more).
         """
-        panel_label = {"transformer": "DiT (Recurrent)",
+        panel_label = {"transformer": "DiT",
                        "transformer_diffusion": "TF-Diffusion"}.get(entry.model_type)
         if panel_label:
             self.train_model_type_selector.set(panel_label)
@@ -1166,7 +1169,7 @@ class MinecraftStructureApp(ctk.CTk):
         ctk.CTkLabel(type_frame, text=self._tr("model_type"), font=("Segoe UI", 14, "bold")).grid(
             row=0, column=0, padx=(0, 8), sticky="w")
         self.train_model_type_selector = ctk.CTkSegmentedButton(
-            type_frame, values=["TF-Diffusion", "DiT (Recurrent)"],
+            type_frame, values=["TF-Diffusion", "DiT"],
             command=self._on_train_type_change, font=("Segoe UI", 12),
         )
         self.train_model_type_selector.grid(row=0, column=1, sticky="w")
@@ -1516,6 +1519,21 @@ class MinecraftStructureApp(ctk.CTk):
         self.attention_window_menu.grid(row=row, column=1, sticky="w", padx=4, pady=(4, 2))
         row += 1
 
+        ctk.CTkLabel(panel, text=self._tr("dit_lr_schedule"), font=("Segoe UI", 11)).grid(
+            row=row, column=0, sticky="w", pady=(4, 2))
+        self.dit_lr_schedule_var = ctk.StringVar(value="Constant")
+        ctk.CTkOptionMenu(panel, values=["Constant", "Cosine decay"],
+                          variable=self.dit_lr_schedule_var, width=150).grid(
+            row=row, column=1, sticky="w", padx=4, pady=(4, 2))
+        row += 1
+
+        ctk.CTkLabel(panel, text=self._tr("diff_steps"), font=("Segoe UI", 11)).grid(
+            row=row, column=0, sticky="w", pady=(4, 2))
+        self.dit_diffusion_steps_var = ctk.StringVar(value="50")
+        ctk.CTkEntry(panel, textvariable=self.dit_diffusion_steps_var, width=80).grid(
+            row=row, column=1, sticky="w", pady=(4, 2))
+        row += 1
+
         self.show_advanced = False
         self.advanced_btn = ctk.CTkButton(panel, text=self._tr("btn_advanced"), font=("Segoe UI", 11),
                                           width=180, height=28, fg_color="#334155", hover_color="#475569",
@@ -1546,9 +1564,6 @@ class MinecraftStructureApp(ctk.CTk):
             self.adv_vars[key] = var
             self.adv_entries[key] = entry
             var.trace_add("write", lambda *_: self._update_arch_from_advanced())
-        ctk.CTkLabel(self.advanced_frame, text="Max. recurrent depth").grid(row=4, column=0, sticky="w", padx=8, pady=3)
-        self.dit_depth_var = ctk.StringVar(value="4")
-        ctk.CTkEntry(self.advanced_frame, width=80, textvariable=self.dit_depth_var).grid(row=4, column=1, sticky="w", padx=4, pady=3)
         self.moe_enabled_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(self.advanced_frame, text="Mixture of Experts", variable=self.moe_enabled_var).grid(row=5, column=0, sticky="w", padx=8, pady=3)
         self.moe_experts_var = ctk.StringVar(value="4")
@@ -1606,7 +1621,7 @@ class MinecraftStructureApp(ctk.CTk):
             if hasattr(self, 'tf_panel'):
                 self.tf_panel.grid()
             self.train_btn_tf_diffusion.grid()
-        elif value == "DiT (Recurrent)":
+        elif value == "DiT":
             if hasattr(self, 'transformer_panel'):
                 self.transformer_panel.grid()
             self.train_btn_dit.grid()
@@ -2391,7 +2406,7 @@ class MinecraftStructureApp(ctk.CTk):
         self.model_registry.discover()
         models = self.model_registry.get_by_type(self.model_type)
         if self.model_type_selector.get() == "DiT":
-            models = [m for m in models if m.recurrent_depth > 1 or m.moe_experts > 0]
+            models = [m for m in models if m.diffusion_steps > 0 or m.recurrent_depth > 1 or m.moe_experts > 0]
         names = [m.name for m in models] if models else [self._tr("none")]
         current = ""
         if self.model_type == "transformer" and self.current_transformer_name:
@@ -2516,7 +2531,9 @@ class MinecraftStructureApp(ctk.CTk):
             window_size=ckpt.get("window_size", 0),
             tread_ratio=ckpt.get("tread_ratio", 0.25),
             ssa_topk=ckpt.get("ssa_topk", 16),
+            ssa_normalize=ckpt.get("ssa_normalize", False),
             voxel_mask_ratio=ckpt.get("voxel_mask_ratio", 0.65),
+            diffusion_steps=ckpt.get("diffusion_steps", 0),
         ).to(device)
         missing, unexpected = model.load_state_dict(ckpt["model_state"], strict=False)
         if unexpected or any(not key.startswith("recurrence_router.") for key in missing):
@@ -2609,7 +2626,7 @@ class MinecraftStructureApp(ctk.CTk):
         tf_name = self.current_transformer_name or self.model_registry.default_transformer
         if self.generation_dit_mode:
             dit_models = [m for m in self.model_registry.get_by_type("transformer")
-                          if m.recurrent_depth > 1 or m.moe_experts > 0]
+                          if m.diffusion_steps > 0 or m.recurrent_depth > 1 or m.moe_experts > 0]
             tf_name = self.current_transformer_name if self.current_transformer_name in {m.name for m in dit_models} else (dit_models[0].name if dit_models else None)
         df_name = self.current_diffusion_name or self.model_registry.default_diffusion
         tf_diff_name = self.current_tf_diffusion_name or self.model_registry.default_tf_diffusion
@@ -2636,13 +2653,16 @@ class MinecraftStructureApp(ctk.CTk):
         if errors:
             status = f"{status} | {self._tr('status_model_errors')}: {', '.join(errors)[:120]}"
         self.after(0, lambda s=status: self.model_status.configure(text=s))
+        self.after(0, self._update_diffusion_visibility)
 
     # ═══════════════════════════════════════════════════════════════
     # GENERATION
     # ═══════════════════════════════════════════════════════════════
 
     def _update_diffusion_visibility(self):
-        is_diff = self.model_type in ("diffusion", "transformer_diffusion")
+        is_diff = (self.model_type in ("diffusion", "transformer_diffusion") or
+                   (self.model_type == "transformer" and self.transformer_model is not None
+                    and self.transformer_model.diffusion_steps > 0))
         self.diff_steps_label.configure(text_color=("white", "white") if is_diff else ("gray70", "gray70"))
         self.diff_steps_slider.configure(state="normal" if is_diff else "disabled")
         self.diff_steps_value.configure(text_color=("white", "white") if is_diff else ("gray70", "gray70"))
@@ -2731,6 +2751,8 @@ class MinecraftStructureApp(ctk.CTk):
                 self.after(0, lambda m=plan_message: self.status_var.set(m))
             info = ""
             if self.model_type == "transformer" and self.transformer_model is not None:
+                diffusion_args = ({"num_steps": diff_steps}
+                                  if self.transformer_model.diffusion_steps else {})
                 if self.transformer_model.text_encoder_name:
                     if (self.dit_encoder is None or
                             self.dit_encoder.display_name != self.transformer_model.text_encoder_name):
@@ -2747,12 +2769,14 @@ class MinecraftStructureApp(ctk.CTk):
                         temperature=temp, top_k=topk, chunk_voxels=chunk_voxels,
                         prompt_embeddings=prompt_embeddings,
                         prompt_attention_mask=prompt_mask,
+                        **diffusion_args,
                     )[0].cpu()
                 else:
                     prompt_ids = self.prompt_tokenizer.encode(prompt).unsqueeze(0).to(device)
                     grid = self.transformer_model.generate(
                         prompt_ids, temperature=temp, top_k=topk,
-                        chunk_voxels=chunk_voxels)[0].cpu()
+                        chunk_voxels=chunk_voxels,
+                        **diffusion_args)[0].cpu()
                 self.id_to_block = self.voxel_tokenizer.id_to_block
                 gs = grid.shape
                 info = self._tr("gen_transformer_done", x=gs[0], y=gs[1], z=gs[2], temp=f"{temp:.2f}", topk=topk, prompt=prompt[:60])
@@ -3326,6 +3350,8 @@ class MinecraftStructureApp(ctk.CTk):
             "lr": max(1e-6, lr),
             "air_weight": air_weight,
             "grad_accum": grad_accum,
+            "lr_schedule": ("cosine" if getattr(self, "dit_lr_schedule_var", None)
+                            and self.dit_lr_schedule_var.get() == "Cosine decay" else "constant"),
         }
 
     def _dataset_progress_callback(self):
@@ -3408,19 +3434,17 @@ class MinecraftStructureApp(ctk.CTk):
             arch = self._selected_arch
         arch = dict(arch or {})
         arch["window_size"] = self._get_attention_window_size()
-        if self.train_model_type_selector.get() == "DiT (Recurrent)":
+        if self.train_model_type_selector.get() == "DiT":
             try:
-                arch["recurrent_depth"] = int(self.dit_depth_var.get())
+                arch["recurrent_depth"] = 1
                 arch["moe_experts"] = max(0, int(self.moe_experts_var.get())) if self.moe_enabled_var.get() else 0
                 arch["moe_active"] = max(1, int(self.moe_active_var.get()))
+                arch["diffusion_steps"] = max(1, int(self.dit_diffusion_steps_var.get()))
             except (TypeError, ValueError):
                 self.status_var.set("Ungültige DiT/MoE-Konfiguration")
                 return
-            if arch["recurrent_depth"] < 2:
-                self.status_var.set("DiT braucht mindestens 2 Recurrent-Schritte")
-                return
-            if arch["recurrent_depth"] > 64 or arch["moe_experts"] > 32:
-                self.status_var.set("Maximal 64 Recurrent-Schritte und 32 Experten sind erlaubt")
+            if arch["moe_experts"] > 32:
+                self.status_var.set("Maximal 32 Experten sind erlaubt")
                 return
             if arch["moe_experts"] and arch["moe_active"] > arch["moe_experts"]:
                 self.status_var.set("Aktive Experten dürfen nicht größer als die Gesamtzahl sein")
@@ -3451,7 +3475,7 @@ class MinecraftStructureApp(ctk.CTk):
             augmentation_diversity = int(params["augmentation_diversity"])
             allow_vertical_movement = bool(params["allow_vertical_movement"])
         params["continue_from"] = continue_from
-        params["dit_enabled"] = self.train_model_type_selector.get() == "DiT (Recurrent)"
+        params["dit_enabled"] = self.train_model_type_selector.get() == "DiT"
         params["window_size"] = arch["window_size"]
         gs_label = f"{grid_size[0]}x{grid_size[1]}x{grid_size[2]}"
         self.training_running = True
@@ -3552,6 +3576,18 @@ class MinecraftStructureApp(ctk.CTk):
             )
             self._report_dataset_ready(dataset)
 
+            dit_prompt_cache = None
+            if dit_encoder is not None:
+                from app.dit_prompt_cache import DiTPromptCache
+
+                def report_prompt_cache(done, total):
+                    self.after(0, lambda d=done, t=total: self.status_var.set(
+                        self._tr("dit_cache_progress", done=d, total=t)))
+
+                dit_prompt_cache = DiTPromptCache(
+                    (example.prompt for example in dataset.examples), dit_encoder,
+                    progress=report_prompt_cache)
+
             # ── VRAM-Plan ──
             # Lokale Fenster-Attention und chunkweise Logits werden vor dem
             # Training gemeinsam mit Batch und Speicherbudget geplant.
@@ -3571,10 +3607,10 @@ class MinecraftStructureApp(ctk.CTk):
                 elif arch:
                     plan_d_model = arch["d_model"]
                     plan_nhead = arch["nhead"]
-                    plan_layers = arch.get("recurrent_depth", arch["num_layers"]) if params.get("dit_enabled") else arch["num_layers"]
+                    plan_layers = arch["num_layers"]
                     plan_ff = arch["dim_feedforward"]
                     plan_window_size = int(arch.get("window_size", 8))
-                    plan_recurrent_depth = plan_layers if params.get("dit_enabled") else 1
+                    plan_recurrent_depth = 1
                 else:
                     plan_d_model, plan_nhead, plan_layers, plan_ff = 192, 6, 5, 768
                     plan_window_size, plan_recurrent_depth = 8, 1
@@ -3617,7 +3653,7 @@ class MinecraftStructureApp(ctk.CTk):
                         d_model, nhead, num_layers, dim_ff = 192, 6, 5, 768
                     arch_cfg = arch or {}
                     is_dit = bool(params.get("dit_enabled", False))
-                    recurrent_depth = max(1, int(arch_cfg.get("recurrent_depth", 4))) if is_dit else 1
+                    recurrent_depth = 1
                     moe_experts = int(arch_cfg.get("moe_experts", 0)) if is_dit else 0
                     moe_active = int(arch_cfg.get("moe_active", 1)) if is_dit else 1
                     model = SharedWeightVoxelTransformer(
@@ -3629,12 +3665,17 @@ class MinecraftStructureApp(ctk.CTk):
                         window_size=int(arch_cfg.get("window_size", params.get("window_size", 8))),
                         text_input_dim=int(dit_encoder.hidden_dim) if dit_encoder else 0,
                         text_encoder_name=dit_encoder_name,
+                        diffusion_steps=int(arch_cfg.get("diffusion_steps", 50)) if is_dit else 0,
                     ).to(device)
                     print(f"DiT parameters total/active: {model.num_parameters:,} / {model.active_parameters:,}")
                     dataset.prompt_tokenizer.save(out_dir / "prompt_vocab.json")
                     dataset.voxel_tokenizer.save(out_dir / "block_vocab.json")
 
                 optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+                lr_schedule = params.get("lr_schedule", "constant")
+                scheduler = (torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=max(1, epochs * total_batches))
+                    if lr_schedule == "cosine" else None)
                 total_start = time.time()
                 for epoch in range(1, epochs + 1):
                     if not self.training_running:
@@ -3650,25 +3691,29 @@ class MinecraftStructureApp(ctk.CTk):
                         # geteilt, zero_grad/step passieren einmal pro Batch. Als
                         # Anteil zaehlt die Gewichtsmasse (nicht die Beispielzahl),
                         # damit die Gradienten exakt die des grossen Batches sind.
-                        masses = (per_sample_weight_mass(batch["voxel_ids"], batch)
-                                  if micro_batch < batch_size else None)
+                        if model.diffusion_steps:
+                            parts = iter_dit_diffusion_micro_batches(batch, micro_batch, model.diffusion_steps)
+                        else:
+                            masses = (per_sample_weight_mass(batch["voxel_ids"], batch)
+                                      if micro_batch < batch_size else None)
+                            parts = iter_micro_batches(batch, micro_batch, sample_mass=masses)
                         optimizer.zero_grad(set_to_none=True)
                         batch_loss = 0.0
-                        for micro, share in iter_micro_batches(batch, micro_batch,
-                                                               sample_mass=masses):
+                        for micro, share in parts:
                             prompt_ids = micro["prompt_ids"].to(device)
                             target = micro["voxel_ids"].to(device).reshape(prompt_ids.shape[0], -1)
                             target = model.safe_clamp_target(target)
-                            if dit_encoder is not None:
-                                with torch.no_grad():
-                                    encoded = dit_encoder(list(micro["prompt_text"]))
-                                    prompt_embeddings = encoded["last_hidden_state"].to(
-                                        device=device, dtype=next(model.parameters()).dtype)
-                                    prompt_mask = encoded["attention_mask"].to(device)
+                            if dit_prompt_cache is not None:
+                                prompt_embeddings, prompt_mask = dit_prompt_cache.batch(
+                                    micro["prompt_text"], device=device,
+                                    dtype=next(model.parameters()).dtype)
                                 model_inputs = {"prompt_embeddings": prompt_embeddings,
                                                 "prompt_attention_mask": prompt_mask}
                             else:
                                 model_inputs = {"prompt_ids": prompt_ids}
+                            if model.diffusion_steps:
+                                model_inputs.update(diffusion_mask=micro["diffusion_mask"],
+                                                    diffusion_time=micro["diffusion_time"])
                             sample_weight = micro["sample_weight"].to(device).view(-1, 1).expand_as(target)
                             per_block_w = micro["per_block_weight"].to(device).view(-1, 1).expand_as(target)
                             per_air_w = micro["per_air_weight"].to(device).view(-1, 1).expand_as(target)
@@ -3678,7 +3723,11 @@ class MinecraftStructureApp(ctk.CTk):
                                 grad_scale=share, **model_inputs,
                             )
                             batch_loss += loss * share
+                        if not math.isfinite(batch_loss):
+                            raise FloatingPointError(f"Nicht-endlicher Trainings-Loss in Epoche {epoch}, Batch {batch_num}.")
                         apply_optimizer_step(model, optimizer)
+                        if scheduler is not None:
+                            scheduler.step()
                         total_loss += batch_loss
                         if batch_num % max(1, total_batches // 10) == 0 or batch_num == total_batches:
                             self.after(0, lambda bp=batch_num/total_batches, bn=batch_num, tb=total_batches: (
@@ -3700,12 +3749,15 @@ class MinecraftStructureApp(ctk.CTk):
                                 "window_size": model.window_size,
                                 "tread_ratio": model.tread_ratio,
                                 "ssa_topk": model.ssa_topk,
+                                "ssa_normalize": model.ssa_normalize,
                                 "voxel_mask_ratio": model.voxel_mask_ratio,
+                                "diffusion_steps": model.diffusion_steps,
                                 "moe_experts": model.moe_experts, "moe_active": model.moe_active,
                                 "text_encoder_name": model.text_encoder_name,
                                 "text_input_dim": model.text_input_dim,
                                 "augmentation_diversity": augmentation_diversity,
                                 "allow_vertical_movement": allow_vertical_movement,
+                                "lr_schedule": lr_schedule,
                                 "epoch": done_epoch, "loss": avg_loss}, out_dir / "model.pt")
                 self.after(0, lambda: self.status_var.set(self._tr("status_transformer_done")))
 
@@ -3828,21 +3880,22 @@ class MinecraftStructureApp(ctk.CTk):
         params["data_dirs"] = list(self.data_dirs)
         params["model_type"] = {
             "Transformer": "transformer",
-            "DiT (Recurrent)": "transformer",
+            "DiT": "transformer",
             "Diffusion": "diffusion",
             "TF-Diffusion": "transformer_diffusion",
         }.get(self.train_model_type_selector.get(), "transformer")
-        params["dit_enabled"] = self.train_model_type_selector.get() == "DiT (Recurrent)"
+        params["dit_enabled"] = self.train_model_type_selector.get() == "DiT"
         params["architecture"] = dict(getattr(self, "_selected_arch", None) or {})
         params["architecture"]["window_size"] = self._get_attention_window_size()
-        if self.train_model_type_selector.get() == "DiT (Recurrent)":
+        if self.train_model_type_selector.get() == "DiT":
             selected_encoder = self.dit_text_encoder_var.get()
             params["dit_text_encoder_name"] = (
                 None if selected_encoder == "Learned embeddings" else selected_encoder)
             params["architecture"].update({
-                "recurrent_depth": max(1, int(self.dit_depth_var.get())),
+                "recurrent_depth": 1,
                 "moe_experts": max(0, int(self.moe_experts_var.get())) if self.moe_enabled_var.get() else 0,
                 "moe_active": max(1, int(self.moe_active_var.get())),
+                "diffusion_steps": max(1, int(self.dit_diffusion_steps_var.get())),
             })
         else:
             for key in ("recurrent_depth", "moe_experts", "moe_active"):
@@ -3890,6 +3943,7 @@ class MinecraftStructureApp(ctk.CTk):
                                                model_type=model_type, data_dirs=params.get("data_dirs"),
                                                architecture=arch, tf_unet_config=tf_unet_config,
                                                air_weight=air_weight,
+                                               lr_schedule=params.get("lr_schedule", "constant"),
                                                encoder_name=enc_name, context_dim=ctx_dim)
             self.after(0, lambda p=export_path: self.status_var.set(self._tr("status_kaggle_done", name=p.name)))
             self.after(0, lambda p=export_path: showinfo(

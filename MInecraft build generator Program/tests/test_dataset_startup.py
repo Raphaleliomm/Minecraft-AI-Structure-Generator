@@ -264,6 +264,18 @@ def test_observer_api_matches_fit():
     assert direct.id_to_block == streaming.id_to_block
 
 
+def test_vocabulary_excludes_structures_that_do_not_fit_training_grid(tmp_path):
+    for name, size, block in [("small", 2, "minecraft:stone"),
+                               ("large", 5, "minecraft:diamond_block")]:
+        save_schem(tmp_path / f"{name}.schem", torch.ones((size, size, size), dtype=torch.long),
+                   [AIR, block])
+        (tmp_path / f"{name}.txt").write_text(name, encoding="utf-8")
+    dataset = MultiSourceSchematicDataset([tmp_path], target_size=(4, 4, 4),
+                                          augmentation_diversity=0)
+    assert "minecraft:stone" in dataset.voxel_tokenizer.block_to_id
+    assert "minecraft:diamond_block" not in dataset.voxel_tokenizer.block_to_id
+
+
 def test_varint_decoder_matches_reference():
     rng = random.Random(7)
     cases = [

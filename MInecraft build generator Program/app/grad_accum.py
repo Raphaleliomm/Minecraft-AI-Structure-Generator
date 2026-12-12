@@ -134,6 +134,35 @@ def per_sample_weight_mass(voxel_ids: torch.Tensor, batch: Dict[str, Any]) -> to
     return per_voxel_weight(flat, batch, batch_size).sum(dim=1)
 
 
+def iter_dit_diffusion_micro_batches(batch: Dict[str, Any], max_size: int,
+                                     diffusion_steps: int):
+    """Sample the full batch's diffusion masks before computing loss shares.
+
+    Each local loss clamps its denominator to one, so its share must use that
+    same denominator; the resulting summed loss equals the unsplit batch loss.
+    """
+    if diffusion_steps < 1:
+        raise ValueError("diffusion_steps must be positive")
+    ids = batch["voxel_ids"]
+    count = int(ids.shape[0])
+    flat = ids.reshape(count, -1)
+    t = torch.randint(1, diffusion_steps + 1, (count,), device=flat.device)
+    times = t.float() / diffusion_steps
+    mask = torch.rand(flat.shape, device=flat.device) < times[:, None]
+    mask[:, 0] |= ~mask.any(dim=1)
+    masses = (per_voxel_weight(flat, batch, count) * mask).sum(dim=1)
+    total = masses.sum().clamp_min(1.0)
+    extended = dict(batch, diffusion_mask=mask, diffusion_time=times)
+    sizes = micro_batch_sizes(count, max_size)
+    parts = split_batch(extended, sizes)
+    offset = 0
+    for part, size in zip(parts, sizes):
+        mass = masses[offset:offset + size].sum()
+        share = float(mass.clamp_min(1.0) / total) if mass > 0 else 0.0
+        yield part, share
+        offset += size
+
+
 def batch_total_size(batch: Dict[str, Any]) -> int:
     """Batch-Groesse eines Batch-Dictionaries.
 
@@ -230,7 +259,7 @@ def _windows(sizes: Sequence[int]) -> List[Tuple[int, int]]:
     return windows
 
 
-def apply_optimizer_step(model, optimizer, scaler=None, max_norm: float = 1.0) -> None:
+def apply_optimizer_step(model, optimizer, scaler=None, max_norm: float = 1.0) -> torch.Tensor:
     """Gradienten clippen und EINEN Optimizer-Schritt ausfuehren (AMP-fest).
 
     Wird am Ende eines Akkumulations-Fensters aufgerufen - genau einmal pro
@@ -240,9 +269,11 @@ def apply_optimizer_step(model, optimizer, scaler=None, max_norm: float = 1.0) -
     """
     if scaler is not None:
         scaler.unscale_(optimizer)
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+    grad_norm = torch.nn.utils.clip_grad_norm_(
+        model.parameters(), max_norm, error_if_nonfinite=scaler is None)
     if scaler is not None:
         scaler.step(optimizer)
         scaler.update()
     else:
         optimizer.step()
+    return grad_norm

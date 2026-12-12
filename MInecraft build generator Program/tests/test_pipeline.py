@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
+import gzip
 
 import torch
-from nbtlib import File
 
 from dataset import PromptTokenizer, SchematicData, VoxelTokenizer, load_schematic, save_schem
 from model import SharedWeightVoxelTransformer
@@ -25,7 +24,7 @@ def test_model_single_pass_shapes():
     assert model.generate(prompt_ids).shape == (2, 4, 4, 4)
 
 
-def test_tokenizers_and_schem_roundtrip():
+def test_tokenizers_and_schem_roundtrip(tmp_path):
     schematic = SchematicData(
         blocks=["minecraft:air", "minecraft:stone", "minecraft:oak_planks", "minecraft:air"] * 2,
         blocks_stripped=["minecraft:air", "minecraft:stone", "minecraft:oak_planks", "minecraft:air"] * 2,
@@ -35,15 +34,15 @@ def test_tokenizers_and_schem_roundtrip():
     voxel_tokenizer.fit([schematic], target_size=(2, 2, 2))
     grid = voxel_tokenizer.encode_blocks(schematic.blocks, schematic.size, (2, 2, 2))
 
-    out_dir = Path(__file__).resolve().parents[1] / "test_outputs"
-    out_dir.mkdir(exist_ok=True)
-    out = out_dir / "roundtrip.schem"
+    out = tmp_path / "roundtrip.schem"
     save_schem(out, grid, voxel_tokenizer.id_to_block)
 
     loaded = load_schematic(out)
     assert loaded.size == (2, 2, 2)
     assert set(loaded.blocks) == {"minecraft:air", "minecraft:stone", "minecraft:oak_planks"}
-    assert "Schematic" in File.load(out, gzipped=True)[""]
+    # Check the bytes independently of nbtlib's version-dependent root API.
+    # One unnamed TAG_Compound immediately followed by TAG_Compound Schematic.
+    assert gzip.decompress(out.read_bytes()).startswith(b"\x0a\x00\x00\x0a\x00\x09Schematic")
 
 
 def test_prompt_tokenizer_padding():

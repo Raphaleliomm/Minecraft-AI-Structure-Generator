@@ -75,6 +75,7 @@ def _extract_metadata(ckpt: dict) -> Dict:
         "layers": int(ckpt.get("layers", 0)),
         "dim_feedforward": int(ckpt.get("dim_feedforward", 0)),
         "recurrent_depth": int(ckpt.get("recurrent_depth", 1)),
+        "diffusion_steps": int(ckpt.get("diffusion_steps", 0)),
         "moe_experts": int(ckpt.get("moe_experts", 0)),
         "moe_active": int(ckpt.get("moe_active", 1)),
         "channels": int(ckpt.get("channels", 0)),
@@ -140,6 +141,7 @@ class ModelEntry:
     num_layers: int = 0
     dim_feedforward: int = 0
     recurrent_depth: int = 1
+    diffusion_steps: int = 0
     moe_experts: int = 0
     moe_active: int = 1
     channels: int = 0       # Diffusion / TF-Diffusion only
@@ -169,6 +171,7 @@ class ModelEntry:
         self.num_timesteps = int(metadata.get("num_timesteps", 0))
         self.context_dim = int(metadata.get("context_dim", 0))
         self.recurrent_depth = int(metadata.get("recurrent_depth", 1))
+        self.diffusion_steps = int(metadata.get("diffusion_steps", 0))
         self.moe_experts = int(metadata.get("moe_experts", 0))
         self.moe_active = int(metadata.get("moe_active", 1))
         self.cross_attn_heads = int(metadata.get("cross_attn_heads", 0))
@@ -215,11 +218,12 @@ class ModelRegistry:
         # or classic Diffusion models anywhere in the application.
         if self.default_transformer not in self.models or (
             self.models.get(self.default_transformer) and
+            self.models[self.default_transformer].diffusion_steps <= 0 and
             self.models[self.default_transformer].recurrent_depth <= 1 and
             self.models[self.default_transformer].moe_experts <= 0
         ):
             dit_names = [m.name for m in self.get_by_type("transformer")
-                         if m.recurrent_depth > 1 or m.moe_experts > 0]
+                         if m.diffusion_steps > 0 or m.recurrent_depth > 1 or m.moe_experts > 0]
             self.default_transformer = dit_names[0] if dit_names else None
         self.default_diffusion = None
         if self.default_tf_diffusion not in self.models:
@@ -247,7 +251,8 @@ class ModelRegistry:
 
         if model_type == "diffusion":
             return
-        if model_type == "transformer" and int(metadata.get("recurrent_depth", 1)) <= 1 and int(metadata.get("moe_experts", 0)) <= 0:
+        if (model_type == "transformer" and int(metadata.get("diffusion_steps", 0)) <= 0
+                and int(metadata.get("recurrent_depth", 1)) <= 1 and int(metadata.get("moe_experts", 0)) <= 0):
             return
 
         entry = ModelEntry(

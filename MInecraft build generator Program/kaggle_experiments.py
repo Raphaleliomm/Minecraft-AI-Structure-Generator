@@ -233,7 +233,7 @@ def _train_one(name, size_name, design, size_config, train_set, val_set, selecte
                 aw = micro["per_air_weight"].to(device, non_blocking=True).view(-1, 1).expand_as(mb_target)
                 mb_weights = torch.where(mb_target == 0, aw, bw) * sw
                 loss = model.backward_weighted_loss(mb_target, mb_weights,
-                    chunk_voxels=256, grad_scale=share, prompt_ids=mb_prompt)
+                    chunk_voxels=plan.chunk_voxels, grad_scale=share, prompt_ids=mb_prompt)
                 batch_loss += loss * share
             apply_optimizer_step(model, optimizer, max_norm=1.0)
             scheduler.step()

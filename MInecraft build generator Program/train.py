@@ -12,6 +12,7 @@ from app.grad_accum import (
     accumulation_enabled,
     apply_optimizer_step,
     iter_micro_batches,
+    iter_dit_diffusion_micro_batches,
     per_sample_weight_mass,
 )
 from app.paths import default_data_dirs
@@ -228,12 +229,15 @@ def main() -> None:
             # Ohne Akkumulation ist das genau ein Durchlauf (Anteil 1.0). Als
             # Anteil zaehlt die Gewichtsmasse - so sind die summierten Gradienten
             # exakt die des grossen Batches.
-            masses = (per_sample_weight_mass(batch["voxel_ids"], batch)
-                      if plan.accumulated else None)
+            if model.diffusion_steps:
+                parts = iter_dit_diffusion_micro_batches(batch, plan.batch_size, model.diffusion_steps)
+            else:
+                masses = (per_sample_weight_mass(batch["voxel_ids"], batch)
+                          if plan.accumulated else None)
+                parts = iter_micro_batches(batch, plan.batch_size, sample_mass=masses)
             optimizer.zero_grad(set_to_none=True)
             batch_loss = 0.0
-            for micro, share in iter_micro_batches(batch, plan.batch_size,
-                                                   sample_mass=masses):
+            for micro, share in parts:
                 prompt_ids = micro["prompt_ids"].to(device, non_blocking=True)
                 target = micro["voxel_ids"].to(device, non_blocking=True).reshape(prompt_ids.shape[0], -1)
                 target = model.safe_clamp_target(target)
@@ -247,6 +251,9 @@ def main() -> None:
                     }
                 else:
                     model_inputs = {"prompt_ids": prompt_ids}
+                if model.diffusion_steps:
+                    model_inputs.update(diffusion_mask=micro["diffusion_mask"],
+                                        diffusion_time=micro["diffusion_time"])
                 # Adaptive per-structure weights (consistent with GUI)
                 sample_weight = micro["sample_weight"].to(device, non_blocking=True).view(-1, 1)
                 sample_weight = sample_weight.expand_as(target)
@@ -259,6 +266,8 @@ def main() -> None:
                 )
                 batch_loss += loss * share
 
+            if not math.isfinite(batch_loss):
+                raise FloatingPointError(f"Non-finite training loss at epoch {epoch}, batch {num_batches + 1}.")
             if args.grad_clip > 0:
                 apply_optimizer_step(model, optimizer, max_norm=args.grad_clip)
             else:
@@ -292,6 +301,7 @@ def main() -> None:
                     "window_size": model.window_size,
                     "tread_ratio": model.tread_ratio,
                     "ssa_topk": model.ssa_topk,
+                    "ssa_normalize": model.ssa_normalize,
                     "voxel_mask_ratio": model.voxel_mask_ratio,
                     "moe_experts": model.moe_experts,
                     "moe_active": model.moe_active,

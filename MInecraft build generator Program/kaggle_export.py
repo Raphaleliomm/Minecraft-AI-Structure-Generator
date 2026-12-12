@@ -9,12 +9,13 @@ import tempfile
 import unicodedata
 import zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional, Tuple
 
 from app.paths import EXPORTS_DIR, PROJECT_ROOT, default_data_dir_strings
 from app.transformer_encoder import MODEL_TO_ID as _ENCODER_HF_IDS
 from app.transformer_encoder import DEFAULT_ENCODER_HIDDEN_DIM
+from app.transformer_encoder import ENCODER_HIDDEN_DIMS
 
 
 def create_kaggle_export(
@@ -32,6 +33,7 @@ def create_kaggle_export(
     air_weight: float = 75.0,
     encoder_name: Optional[str] = None,
     context_dim: Optional[int] = None,
+    lr_schedule: str = "cosine",
 ) -> Path:
     """Create a complete Kaggle export package.
 
@@ -98,6 +100,7 @@ def create_kaggle_export(
         air_weight=air_weight,
         encoder_name=encoder_name,
         context_dim=context_dim,
+        lr_schedule=lr_schedule,
     )
 
     # ─── 4. Create README ───
@@ -213,14 +216,14 @@ def _package_training_data(export_dir: Path, data_dirs: List[str]) -> None:
         )
     zip_path = export_dir / "training_data.zip"
     with zipfile.ZipFile(str(zip_path), "w", zipfile.ZIP_DEFLATED) as zf:
-        for dir_path_str in data_dirs:
+        for root_index, dir_path_str in enumerate(data_dirs):
             dir_path = Path(dir_path_str)
             if not dir_path.exists():
                 print(f"  Data directory not found, skipping: {dir_path}")
                 continue
             files = [
                 path for path in sorted(dir_path.rglob("*"))
-                if path.is_file() and path.suffix.lower() in {".schem", ".schematic", ".txt"}
+                if path.is_file() and path.suffix.lower() in {".schem", ".schematic"}
             ]
 
             def safe_component(value: str) -> str:
@@ -246,45 +249,33 @@ def _package_training_data(export_dir: Path, data_dirs: List[str]) -> None:
                 )
                 for raw_stem, safe_stem in safe_stems.items()
             }
-            schematic_stems = {
-                (path.parent.relative_to(dir_path).as_posix().casefold(), path.stem.casefold()):
-                    final_stems[path.relative_to(dir_path).with_suffix("").as_posix()]
-                for path in files if path.suffix.lower() in {".schem", ".schematic"}
-            }
-
             for path in files:
                 relative = path.relative_to(dir_path)
                 raw_stem = relative.with_suffix("").as_posix()
                 safe_stem = final_stems[raw_stem]
-                if path.suffix.lower() == ".txt":
-                    key = (relative.parent.as_posix().casefold(), relative.stem.casefold())
-                    safe_stem = schematic_stems.get(key, safe_stem)
-                arcname = f"{safe_component(dir_path.name)}/{safe_stem}{path.suffix.lower()}"
+                arcname = f"{root_index:03d}-{safe_component(dir_path.name)}/{safe_stem}{path.suffix.lower()}"
                 zf.write(str(path), arcname)
 
-            # Some sources store prompt mappings only in prompts.json. The ZIP
-            # intentionally uses portable ASCII names, so preserve those prompts
-            # as sidecars keyed to each schematic instead of copying a JSON map
-            # whose original filenames may no longer match after sanitization.
+            # Resolve prompt precedence before renaming, then write maps for the
+            # portable filenames. This also preserves duplicate prompts and text
+            # containing sidecar separators or metadata-like prefixes.
             try:
                 from dataset import discover_examples_many
                 mapped: dict[Path, list[str]] = {}
                 for schematic_path, prompt, _source in discover_examples_many([dir_path]):
                     mapped.setdefault(schematic_path.resolve(), []).append(prompt)
-                existing_sidecars = {
-                    (p.parent.resolve(), p.stem.casefold())
-                    for p in files if p.suffix.lower() == ".txt"
-                }
+                prompt_maps: dict[str, dict[str, list[str]]] = {}
                 for schematic_path, prompts in mapped.items():
-                    if (schematic_path.parent, schematic_path.stem.casefold()) in existing_sidecars:
-                        continue
                     relative = schematic_path.relative_to(dir_path.resolve())
                     raw_stem = relative.with_suffix("").as_posix()
                     safe_stem = final_stems.get(raw_stem)
                     if safe_stem:
-                        arcname = (f"{safe_component(dir_path.name)}/{safe_stem}.txt")
-                        content = "\n---\n".join(dict.fromkeys(prompts)) + "\n"
-                        zf.writestr(arcname, content.encode("utf-8"))
+                        archive_schem = PurePosixPath(
+                            f"{root_index:03d}-{safe_component(dir_path.name)}/{safe_stem}{schematic_path.suffix.lower()}"
+                        )
+                        prompt_maps.setdefault(str(archive_schem.parent), {})[archive_schem.name] = prompts
+                for parent, mapping in prompt_maps.items():
+                    zf.writestr(f"{parent}/prompts.json", json.dumps(mapping, ensure_ascii=False).encode("utf-8"))
             except Exception as exc:
                 raise RuntimeError(
                     f"Prompts aus {dir_path} konnten nicht sicher in das Kaggle-Archiv "
@@ -331,10 +322,18 @@ def _create_notebook(
     air_weight: float = 75.0,
     encoder_name: Optional[str] = None,
     context_dim: Optional[int] = None,
+    lr_schedule: str = "cosine",
 ) -> None:
     """Create a Kaggle-compatible Jupyter notebook that runs training."""
     gx, gy, gz = grid_size
-    allow_vertical_flag = 'true' if allow_vertical else 'false'
+    allow_vertical_flag = repr(bool(allow_vertical))
+    if lr_schedule not in {"constant", "cosine"}:
+        raise ValueError(f'Unknown learning rate schedule: {lr_schedule}')
+    if encoder_name:
+        if encoder_name not in _ENCODER_HF_IDS:
+            raise ValueError(f'Unknown text encoder: {encoder_name}')
+        if context_dim is None:
+            context_dim = ENCODER_HIDDEN_DIMS[encoder_name]
 
     if model_type == 'transformer':
         arch = architecture or {}
@@ -342,8 +341,9 @@ def _create_notebook(
         nhead = int(arch.get('nhead', 6))
         num_layers = int(arch.get('num_layers', 5))
         dim_ff = int(arch.get('dim_feedforward', 768))
-        recurrent_depth = max(2, int(arch.get('recurrent_depth', 4)))
+        recurrent_depth = 1
         window_size = int(arch.get('window_size', 8))
+        diffusion_steps = max(1, int(arch.get('diffusion_steps', 50)))
         moe_experts = max(0, int(arch.get('moe_experts', 0)))
         moe_active = min(max(1, int(arch.get('moe_active', 1))), max(1, moe_experts))
     elif model_type == 'diffusion':
@@ -364,13 +364,13 @@ def _create_notebook(
                                                    recurrent_depth, moe_experts, moe_active,
                                                    encoder_name if encoder_name else None,
                                                    context_dim if encoder_name else None,
-                                                   window_size)
+                                                   window_size, lr_schedule, diffusion_steps)
         train_code = _build_transformer_train_code(
             air_weight, d_model, nhead, num_layers, dim_ff,
             encoder_name if encoder_name else None, context_dim if encoder_name else None,
-            recurrent_depth, moe_experts, moe_active, window_size,
+            recurrent_depth, moe_experts, moe_active, window_size, lr_schedule, diffusion_steps,
         )
-        model_desc = 'Per-Token Recurrent DiT' if recurrent_depth > 1 else 'Shared-Weight Voxel Transformer'
+        model_desc = 'Diffusion Transformer'
         if moe_experts:
             model_desc += f' with MoE ({moe_active}/{moe_experts} active experts)'
     elif model_type == 'diffusion':
@@ -444,6 +444,8 @@ def _create_notebook(
                 f'ALLOW_VERTICAL = {allow_vertical_flag}\n'
                 f'AIR_WEIGHT = {air_weight}\n'
                 'NOISE_BLOCK_PROB = 0.20\n'
+                'USE_AMP = True  # Mixed precision on CUDA; set False to use full precision.\n'
+                'USE_MULTIPLE_GPUS = True  # Set False to train on the first GPU only.\n'
                 'import torch\n'
                 "DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')\n"
                 'print(f"Device: {DEVICE}")\n'
@@ -470,7 +472,9 @@ def _create_notebook(
                 'print(f"Training examples: {len(dataset)}")\n'
                 'print(f"Block vocab: {len(dataset.voxel_tokenizer.id_to_block)}")\n'
                 'print(f"Prompt vocab: {len(dataset.prompt_tokenizer.token_to_id)}")\n'
-                'loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=2, pin_memory=True)'
+                'dataset.prompt_tokenizer.save("prompt_vocab.json")\n'
+                'dataset.voxel_tokenizer.save("block_vocab.json")\n'
+                'loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=2, pin_memory=True, persistent_workers=True)'
             ),
             _code_cell(model_code),
             _code_cell(train_code),
@@ -495,9 +499,10 @@ def _create_notebook(
     with notebook_path.open('w', encoding='utf-8') as handle:
         json.dump(notebook, handle, indent=1, ensure_ascii=False)
     print(f'  Notebook created: {notebook_path}')
-def _build_transformer_model_code(d_model, nhead, num_layers, dim_ff, recurrent_depth=4,
+def _build_transformer_model_code(d_model, nhead, num_layers, dim_ff, recurrent_depth=1,
                                   moe_experts=0, moe_active=1,
-                                  text_encoder_name=None, context_dim=None, window_size=8):
+                                  text_encoder_name=None, context_dim=None, window_size=8,
+                                  lr_schedule="cosine", diffusion_steps=50):
     encoder_dim = int(context_dim or 0) if text_encoder_name else 0
     code = (
         "# Create model\n"
@@ -513,11 +518,13 @@ def _build_transformer_model_code(d_model, nhead, num_layers, dim_ff, recurrent_
         f"    dim_feedforward={dim_ff},\n"
         f"    recurrent_depth={recurrent_depth}, moe_experts={moe_experts}, moe_active={moe_active},\n"
         f"    window_size={window_size},\n"
+        f"    diffusion_steps={diffusion_steps},\n"
         f"    text_input_dim={encoder_dim}, text_encoder_name={text_encoder_name!r},\n"
         "    dropout=0.1,\n"
         ").to(DEVICE)\n\n"
         "from app.training_memory import plan_transformer_training, describe_training_plan\n"
-        "from app.grad_accum import iter_micro_batches, per_sample_weight_mass, apply_optimizer_step\n"
+        "from app.grad_accum import iter_micro_batches, iter_dit_diffusion_micro_batches, per_sample_weight_mass, apply_optimizer_step\n"
+        "from app.dit_parallel import DiTParallel\n"
         "plan = plan_transformer_training(\n"
         "    GRID_SIZE, BATCH_SIZE, len(dataset.voxel_tokenizer.id_to_block), device=DEVICE,\n"
         f"    d_model={d_model}, nhead={nhead}, num_layers={num_layers}, dim_feedforward={dim_ff},\n"
@@ -526,26 +533,36 @@ def _build_transformer_model_code(d_model, nhead, num_layers, dim_ff, recurrent_
         "print(describe_training_plan(plan, 'en'), flush=True)\n"
         "if not plan.fits:\n"
         "    raise RuntimeError('Selected DiT/grid does not fit the available Kaggle GPU memory.')\n"
-        "loader = DataLoader(dataset, batch_size=plan.effective_batch_size, shuffle=True, num_workers=2, pin_memory=True)\n\n"
+        "devices = [DEVICE]\n"
+        "if USE_MULTIPLE_GPUS and DEVICE.type == 'cuda' and torch.cuda.device_count() > 1:\n"
+        "    devices.append(torch.device('cuda:1'))\n"
+        "parallel = DiTParallel(model, devices)\n"
+        "print(f'DiT devices: {devices}', flush=True)\n"
+        "loader = DataLoader(dataset, batch_size=plan.effective_batch_size, shuffle=True, num_workers=2, pin_memory=True, persistent_workers=True)\n\n"
         "total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)\n"
         "print(f'Trainable parameters: {total_params:,} ({total_params/1e6:.2f}M)')\n\n"
         "print(f'Active parameters per token: {model.active_parameters:,} ({model.active_parameters/1e6:.2f}M)')\n\n"
         "optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)\n\n"
-        "# Cosine LR scheduler with warmup\n"
+        "scaler = torch.amp.GradScaler('cuda', enabled=USE_AMP and DEVICE.type == 'cuda')\n\n"
+        "if scaler.is_enabled(): scaler.scale(torch.ones((), device=DEVICE))  # Initialize before worker threads.\n\n"
         "total_steps = EPOCHS * len(loader)\n"
-        "warmup_steps = min(500, max(1, total_steps // 20))\n\n"
-        "def lr_lambda(step):\n"
-        "    if step < warmup_steps:\n"
-        "        return float(step) / max(1, warmup_steps)\n"
-        "    progress = float(step - warmup_steps) / max(1, total_steps - warmup_steps)\n"
-        "    return 0.5 * (1.0 + math.cos(progress * math.pi))\n\n"
-        "scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)"
+        + ("scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, total_steps))"
+           if lr_schedule == "cosine" else
+           "scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0)")
     )
     if text_encoder_name:
         encoder_setup = (
             "from app.transformer_encoder import FrozenTransformerEncoder\n"
+            "from app.dit_prompt_cache import DiTPromptCache\n"
             f"dit_encoder = FrozenTransformerEncoder(model_name={text_encoder_name!r}, device=DEVICE, "
             "dtype=torch.float16 if DEVICE.type == 'cuda' else torch.float32)\n\n"
+            "prompt_cache = DiTPromptCache((example.prompt for example in dataset.examples), dit_encoder,\n"
+            "    progress=lambda done, total: print(f'Preparing prompts: {done}/{total}', flush=True))\n\n"
+            "# The cached states live on CPU; release the frozen encoder before VRAM planning.\n"
+            "del dit_encoder\n"
+            "import gc\n"
+            "gc.collect()\n"
+            "if DEVICE.type == 'cuda': torch.cuda.empty_cache()\n\n"
         )
         code = code.replace(
             "from app.training_memory import plan_transformer_training, describe_training_plan\n",
@@ -558,47 +575,54 @@ def _build_transformer_model_code(d_model, nhead, num_layers, dim_ff, recurrent_
 
 def _build_transformer_train_code(air_weight, d_model, nhead, num_layers, dim_ff,
                                  text_encoder_name=None, context_dim=None,
-                                 recurrent_depth=4, moe_experts=0, moe_active=1,
-                                 window_size=8):
+                                 recurrent_depth=1, moe_experts=0, moe_active=1,
+                                 window_size=8, lr_schedule="cosine", diffusion_steps=50):
     prompt_forward = (
-        "            with torch.no_grad():\n"
-        "                encoded = dit_encoder(list(micro['prompt_text']))\n"
-        "                prompt_embeddings = encoded['last_hidden_state'].to(DEVICE, dtype=next(model.parameters()).dtype)\n"
-        "                prompt_mask = encoded['attention_mask'].to(DEVICE)\n"
-        "            model_inputs = {'prompt_embeddings': prompt_embeddings, 'prompt_attention_mask': prompt_mask}\n"
-        if text_encoder_name else "            model_inputs = {'prompt_ids': prompt_ids}\n"
+        "    prompt_embeddings, prompt_mask = prompt_cache.batch(\n"
+        "        micro['prompt_text'], device=device, dtype=next(worker_model.parameters()).dtype)\n"
+        "    model_inputs = {'prompt_embeddings': prompt_embeddings, 'prompt_attention_mask': prompt_mask}\n"
+        if text_encoder_name else "    model_inputs = {'prompt_ids': prompt_ids}\n"
     )
     return (
         "# Training Loop\n"
         "best_loss = float('inf')\n"
         "loss_history = []\n"
         "start_time = time.time()\n\n"
+        "def train_micro(worker_model, micro, share, device):\n"
+        "    prompt_ids = micro['prompt_ids'].to(device, non_blocking=True)\n"
+        "    target = micro['voxel_ids'].to(device, non_blocking=True).reshape(prompt_ids.shape[0], -1)\n"
+        "    target = worker_model.safe_clamp_target(target)\n"
+        + prompt_forward +
+        "    model_inputs.update(diffusion_mask=micro['diffusion_mask'], diffusion_time=micro['diffusion_time'])\n"
+        "    sample_weight = micro['sample_weight'].to(device).view(-1, 1).expand_as(target)\n"
+        "    per_block_w = micro['per_block_weight'].to(device).view(-1, 1).expand_as(target)\n"
+        "    per_air_w = micro['per_air_weight'].to(device).view(-1, 1).expand_as(target)\n"
+        "    weight_per_token = torch.where(target == 0, per_air_w, per_block_w) * sample_weight\n"
+        "    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=scaler.is_enabled()):\n"
+        "        return worker_model.backward_weighted_loss(target, weight_per_token, chunk_voxels=plan.chunk_voxels, grad_scale=share, scaler=scaler if scaler.is_enabled() else None, **model_inputs)\n\n"
         "for epoch in range(1, EPOCHS + 1):\n"
         "    model.train()\n"
         "    total_loss = 0.0\n"
         "    num_batches = 0\n\n"
+        "    amp_skipped_steps = 0\n\n"
         "    log_interval = max(1, min(50, (len(loader) + 19) // 20))\n"
         "    for batch in loader:\n"
-        "        masses = per_sample_weight_mass(batch['voxel_ids'], batch) if plan.accumulated else None\n"
-        "        optimizer.zero_grad(set_to_none=True)\n"
-        "        batch_loss = 0.0\n"
-        "        for micro, share in iter_micro_batches(batch, plan.batch_size, sample_mass=masses):\n"
-        "            prompt_ids = micro['prompt_ids'].to(DEVICE, non_blocking=True)\n"
-        "            target = micro['voxel_ids'].to(DEVICE, non_blocking=True).reshape(prompt_ids.shape[0], -1)\n"
-        "            target = model.safe_clamp_target(target)\n\n"
-        + prompt_forward +
-        "            sample_weight = micro['sample_weight'].to(DEVICE).view(-1, 1).expand_as(target)\n"
-        "            per_block_w = micro['per_block_weight'].to(DEVICE).view(-1, 1).expand_as(target)\n"
-        "            per_air_w = micro['per_air_weight'].to(DEVICE).view(-1, 1).expand_as(target)\n"
-        "            weight_per_token = torch.where(target == 0, per_air_w, per_block_w) * sample_weight\n"
-        "            loss = model.backward_weighted_loss(target, weight_per_token, chunk_voxels=512, grad_scale=share, **model_inputs)\n"
-        "            batch_loss += float(loss) * share\n"
-        "        apply_optimizer_step(model, optimizer, max_norm=1.0)\n"
-        "        scheduler.step()\n\n"
+        "        batch_count = len(batch['voxel_ids'])\n"
+        "        micro_size = min(plan.batch_size, max(1, (batch_count + len(devices) - 1) // len(devices)))\n"
+        "        micro_batches = list(iter_dit_diffusion_micro_batches(batch, micro_size, model.diffusion_steps))\n"
+        "        batch_loss = parallel.backward(micro_batches, train_micro)\n"
+        "        if not math.isfinite(batch_loss):\n"
+        "            raise FloatingPointError(f'Non-finite training loss at epoch {epoch}, batch {num_batches + 1}; best checkpoint retained.')\n"
+        "        old_scale = scaler.get_scale()\n"
+        "        grad_norm = apply_optimizer_step(model, optimizer, scaler=scaler if scaler.is_enabled() else None, max_norm=1.0)\n"
+        "        if scaler.is_enabled() and scaler.get_scale() < old_scale: amp_skipped_steps += 1\n"
+        "        if not scaler.is_enabled() or scaler.get_scale() >= old_scale:\n"
+        "            scheduler.step()\n\n"
+        "        parallel.synchronize()\n"
         "        total_loss += batch_loss\n"
         "        num_batches += 1\n\n"
         "        if num_batches % log_interval == 0 or num_batches == len(loader):\n"
-        "            print(f'  step={num_batches}/{len(loader)} ({100*num_batches/max(1,len(loader)):.0f}%)  loss_so_far={total_loss/max(1,num_batches):.4f}', flush=True)\n\n"
+        "            print(f'  step={num_batches}/{len(loader)} ({100*num_batches/max(1,len(loader)):.0f}%)  loss_so_far={total_loss/max(1,num_batches):.4f}  grad_norm={grad_norm.item():.3g}  amp_scale={scaler.get_scale():.3g}  amp_skipped={amp_skipped_steps}', flush=True)\n\n"
         "    avg_loss = total_loss / max(num_batches, 1)\n"
         "    loss_history.append(avg_loss)\n"
         "    elapsed = time.time() - start_time\n\n"
@@ -616,6 +640,9 @@ def _build_transformer_train_code(air_weight, d_model, nhead, num_layers, dim_ff
         f"            'dim_feedforward': {dim_ff},\n"
         f"            'recurrent_depth': {recurrent_depth},\n"
         f"            'window_size': {window_size},\n"
+        "            'ssa_normalize': model.ssa_normalize,\n"
+        f"            'diffusion_steps': {diffusion_steps},\n"
+        f"            'lr_schedule': {lr_schedule!r},\n"
         f"            'moe_experts': {moe_experts},\n"
         f"            'moe_active': {moe_active},\n"
         f"            'text_encoder_name': {text_encoder_name!r},\n"
@@ -685,7 +712,7 @@ def _build_diffusion_train_code(air_weight):
 
 
 def _build_tf_diffusion_model_code(channels, ch_mult, d_model, ca_heads, encoder_name="Phi-3.5-mini", context_dim=DEFAULT_ENCODER_HIDDEN_DIM):
-    ch_mult_str = ", ".join(str(m) for m in ch_mult)
+    ch_mult_str = repr(tuple(ch_mult))
     hf_id = _ENCODER_HF_IDS.get(encoder_name, "microsoft/Phi-3.5-mini-instruct")
     is_t5 = "t5" in encoder_name.lower()
     if is_t5:
@@ -702,7 +729,7 @@ def _build_tf_diffusion_model_code(channels, ch_mult, d_model, ca_heads, encoder
         "    grid_size=GRID_SIZE,\n"
         f"    d_model={d_model},\n"
         f"    channels={channels},\n"
-        f"    channel_multipliers=({ch_mult_str}),\n"
+        f"    channel_multipliers={ch_mult_str},\n"
         "    num_timesteps=50,\n"
         f"    context_dim={context_dim},  # {encoder_name} hidden dim\n"
         f"    cross_attn_heads={ca_heads},\n"
@@ -727,13 +754,13 @@ def _build_tf_diffusion_model_code(channels, ch_mult, d_model, ca_heads, encoder
         "from app.grad_accum import apply_optimizer_step, iter_micro_batches, per_sample_weight_mass\n"
         "plan = plan_diffusion_training(\n"
         "    GRID_SIZE, BATCH_SIZE, model.num_blocks, device=DEVICE,\n"
-        f"    channels={channels}, channel_multipliers=({ch_mult_str}), d_model={d_model},\n"
+        f"    channels={channels}, channel_multipliers={ch_mult_str}, d_model={d_model},\n"
         f"    cross_attn_heads={ca_heads}, context_dim={context_dim}, context_len=512,\n"
         ")\n"
         "print(describe_training_plan(plan, 'en'), flush=True)\n"
         "if not plan.fits:\n"
         "    raise RuntimeError('Selected TF-Diffusion/grid does not fit the available Kaggle GPU memory.')\n"
-        "loader = DataLoader(dataset, batch_size=plan.effective_batch_size, shuffle=True, num_workers=2, pin_memory=True)\n"
+        "loader = DataLoader(dataset, batch_size=plan.effective_batch_size, shuffle=True, num_workers=2, pin_memory=True, persistent_workers=True)\n"
         f"ENCODER_DISPLAY_NAME = '{encoder_name}'\n"
         f"ENCODER_HF_ID = '{hf_id}'\n"
         f"ENCODER_HIDDEN_DIM = {context_dim}\n"
@@ -828,7 +855,7 @@ def _create_readme(
     if model_type == "transformer":
         arch = architecture or {}
         arch_str = (f"d_model={arch.get('d_model', 192)}, nhead={arch.get('nhead', 6)}, "
-                    f"max_depth={max(2, int(arch.get('recurrent_depth', 4)))}, "
+                    f"layers={int(arch.get('num_layers', 5))}, "
                     f"window={arch.get('window_size', 8)}³, "
                     f"MoE={arch.get('moe_active', 1)}/{arch.get('moe_experts', 0)}, "
                     f"FFN={arch.get('dim_feedforward', 768)}")
@@ -842,7 +869,7 @@ def _create_readme(
         arch_str = "d_model=192, nhead=6, layers=5, FFN=768"
 
     model_desc = {
-        "transformer": "Per-Token Recurrent DiT",
+        "transformer": "Diffusion Transformer",
         "diffusion": "3D Voxel Diffusion Model",
         "transformer_diffusion": "Transformer Diffusion Model",
     }.get(model_type, "Transformer")
@@ -876,11 +903,10 @@ def _create_readme(
    - Click "Run All"
    - Training will run for {epochs} epochs with batch size {batch_size}
    - Grid size: {gx}×{gy}×{gz}
-   - The best model checkpoint will be saved as `model.pt`
+   - The best model checkpoint and its vocabularies will be saved as `model.pt`, `prompt_vocab.json` and `block_vocab.json`
 
 4. **Download the Result**
-   - After training completes, find `model.pt` in the output
-   - Download it and place it in your local `runs/` directory
+   - Download all three files and put them together in a model folder under your local `runs/` directory
 
 ## Training Settings
 
@@ -896,9 +922,10 @@ def _create_readme(
 
 ## Notes
 
-- Training typically takes **2-8 hours** on 2× T4 GPUs depending on dataset size.
-- The DiT notebook uses cosine LR scheduling with a warmup of up to 500 steps,
-  scaled down for shorter runs.
+- DiT uses up to two GPUs when available; set `USE_MULTIPLE_GPUS = False` in the notebook to use one.
+- DiT uses mixed precision on CUDA by default; set `USE_AMP = False` to disable it.
+- Training time depends on the GPU, model and dataset.
+- The DiT learning-rate schedule follows the selection made during export.
 - Loss weighting uses adaptive per-structure weights with air_weight={air_weight}.
 - If you want to train a different architecture, edit the model creation cell.
 """

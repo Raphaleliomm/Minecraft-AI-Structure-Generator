@@ -309,6 +309,18 @@ def test_start_training_rejects_unknown_types(monkeypatch):
     assert _FakeThread.started == []          # kein Worker gestartet
 
 
+def test_collect_training_params_reads_dit_lr_schedule():
+    app = SimpleNamespace(
+        train_epochs_entry=SimpleNamespace(get=lambda: "2"),
+        train_batch_entry=SimpleNamespace(get=lambda: "4"),
+        train_lr_entry=SimpleNamespace(get=lambda: "0.001"),
+        dit_lr_schedule_var=SimpleNamespace(get=lambda: "Cosine decay"),
+    )
+    assert MinecraftStructureApp._collect_training_params(app)["lr_schedule"] == "cosine"
+    app.dit_lr_schedule_var = SimpleNamespace(get=lambda: "Constant")
+    assert MinecraftStructureApp._collect_training_params(app)["lr_schedule"] == "constant"
+
+
 def test_start_training_forwards_continue_and_overrides(monkeypatch):
     monkeypatch.setattr(main_app, "threading", SimpleNamespace(Thread=_FakeThread))
     _FakeThread.started = []
@@ -434,7 +446,7 @@ def test_sync_training_widgets_mirrors_grid_and_params():
     assert app.entries["batch"].values == ["2"]
     assert app.entries["lr"].values == ["0.0005"]
     assert app.vertical["selected"] is True
-    assert app.panels == ["DiT (Recurrent)", "DiT (Recurrent)"]
+    assert app.panels == ["DiT", "DiT"]
     assert app.tab["view"] == "tab_training"
 
 
