@@ -832,7 +832,18 @@ def load_schematic(path: str | Path, max_voxels: int | None = None) -> Schematic
         size = (width, height, length)
         if max_voxels is not None and width * height * length > max_voxels:
             raise SchematicTooLarge(path, size, max_voxels)
-        blocks_raw = [f"legacy:{int(v) & 0xFF}" for v in root["Blocks"]]
+        low = root["Blocks"]
+        high = root.get("AddBlocks")
+        if high is None:
+            blocks_raw = [f"legacy:{int(v) & 0xFF}" for v in low]
+        else:
+            if len(high) < (len(low) + 1) // 2:
+                raise ValueError(f"Truncated AddBlocks in {path}")
+            # MCEdit packs even indices into the low nibble, odd indices into the high one.
+            blocks_raw = []
+            for i, value in enumerate(low):
+                upper = (int(high[i // 2]) >> (4 * (i % 2))) & 0xF
+                blocks_raw.append(f"legacy:{(upper << 8) | (int(value) & 0xFF)}")
         blocks_stripped = [strip_block_state(b) for b in blocks_raw]
         blocks_important = [keep_important_states(b) for b in blocks_raw]
         return SchematicData(blocks_raw, blocks_stripped, blocks_important, size,

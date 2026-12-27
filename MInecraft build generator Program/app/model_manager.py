@@ -104,7 +104,7 @@ def load_checkpoint_metadata(checkpoint_path: Path) -> Dict:
         return cached
 
     try:
-        ckpt = torch.load(checkpoint_path, map_location="cpu")
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     except Exception as exc:  # noqa: BLE001 - defekte Checkpoints duerfen die App nicht killen
         logger.warning("Checkpoint %s konnte nicht geladen werden: %s", checkpoint_path, exc)
         return {}

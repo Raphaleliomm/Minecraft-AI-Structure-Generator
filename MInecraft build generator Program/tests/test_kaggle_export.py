@@ -103,3 +103,18 @@ def test_notebook_uses_selected_learning_rate_schedule(tmp_path, schedule, expec
     assert expected in model
     assert f"'lr_schedule': '{schedule}'" in training
     assert training.index("apply_optimizer_step") < training.index("scheduler.step()")
+
+
+@pytest.mark.parametrize("encoder", ["Phi-3.5-mini", "T5-small"])
+def test_tf_notebook_uses_final_encoder_state(encoder):
+    from kaggle_export import _build_tf_diffusion_model_code, _build_tf_diffusion_train_code
+
+    model = _build_tf_diffusion_model_code(8, [1, 2], 8, 2, encoder)
+    train = _build_tf_diffusion_train_code(75, encoder)
+    ast.parse(model)
+    ast.parse(train)
+    assert "outputs.last_hidden_state" in train
+    assert "output_hidden_states=True" not in train
+    if "t5" not in encoder.lower():
+        assert "encoder = AutoModel.from_pretrained" in model
+        assert "use_cache=False" in train

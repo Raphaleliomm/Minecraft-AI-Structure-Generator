@@ -1840,7 +1840,6 @@ class MinecraftStructureApp(ctk.CTk):
             return
         self.training_running = True
         params["continue_from"] = continue_from
-        params["architecture"] = dict(arch)
         self.tf_progress_bar.set(0)
         self.train_btn_tf_diffusion.configure(state="disabled")
         self.train_stop_btn.configure(state="normal")
@@ -2199,7 +2198,7 @@ class MinecraftStructureApp(ctk.CTk):
             # mehr passen - dann lieber sauber abbrechen.
             raise RuntimeError(self._tr("tm_missing_vocab", name=name))
 
-        ckpt = torch.load(entry.checkpoint_path, map_location="cpu")
+        ckpt = torch.load(entry.checkpoint_path, map_location="cpu", weights_only=True)
         encoder_config = ckpt.get("encoder_config", {}) or {}
         context_dim = int(ckpt.get("context_dim", DEFAULT_ENCODER_HIDDEN_DIM))
         encoder_hint = str(encoder_config.get("display_name", "") or "")
@@ -2480,7 +2479,7 @@ class MinecraftStructureApp(ctk.CTk):
         entry = self.model_registry.get(tf_diff_name)
         if entry is None or not entry.checkpoint_path.exists():
             return False
-        ckpt = torch.load(entry.checkpoint_path, map_location="cpu")
+        ckpt = torch.load(entry.checkpoint_path, map_location="cpu", weights_only=True)
         if self.prompt_tokenizer is None:
             self.prompt_tokenizer = PromptTokenizer.load(entry.path / "prompt_vocab.json")
         if self.voxel_tokenizer is None:
@@ -2515,7 +2514,7 @@ class MinecraftStructureApp(ctk.CTk):
         entry = self.model_registry.get(tf_name)
         if entry is None or not entry.checkpoint_path.exists():
             return False
-        ckpt = torch.load(entry.checkpoint_path, map_location="cpu")
+        ckpt = torch.load(entry.checkpoint_path, map_location="cpu", weights_only=True)
         prompt_tokenizer = PromptTokenizer.load(entry.path / "prompt_vocab.json")
         voxel_tokenizer = VoxelTokenizer.load(entry.path / "block_vocab.json")
         model = SharedWeightVoxelTransformer(
@@ -2552,7 +2551,7 @@ class MinecraftStructureApp(ctk.CTk):
         entry = self.model_registry.get(df_name)
         if entry is None or not entry.checkpoint_path.exists():
             return False
-        ckpt = torch.load(entry.checkpoint_path, map_location="cpu")
+        ckpt = torch.load(entry.checkpoint_path, map_location="cpu", weights_only=True)
         if self.prompt_tokenizer is None:
             self.prompt_tokenizer = PromptTokenizer.load(entry.path / "prompt_vocab.json")
         if self.voxel_tokenizer is None:
@@ -3023,6 +3022,16 @@ class MinecraftStructureApp(ctk.CTk):
     def _refresh_projects(self):
         self.project_listbox.configure(state="normal")
         self.project_listbox.delete("1.0", "end")
+        self._selected_project = None
+        for tag in getattr(self, "_project_tags", []):
+            self.project_listbox.tag_delete(tag)
+        self._project_tags = []
+
+        def select(project, active_tag):
+            self._selected_project = project
+            for tag in self._project_tags:
+                self.project_listbox.tag_config(tag, background="#2563eb" if tag == active_tag else "")
+
         PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
         projects = sorted(PROJECTS_DIR.iterdir()) if PROJECTS_DIR.exists() else []
         for i, proj in enumerate(projects):
@@ -3035,8 +3044,12 @@ class MinecraftStructureApp(ctk.CTk):
                         pt = meta.get("prompt", "?")
                     except Exception:
                         pass
-                self.project_listbox.insert("end", f"{i+1}. {proj.name}\n")
-                self.project_listbox.insert("end", f"   {pt}\n\n")
+                tag = f"project_{i}"
+                self._project_tags.append(tag)
+                self.project_listbox.insert("end", f"{i+1}. {proj.name}\n   {pt}\n", (tag,))
+                self.project_listbox.insert("end", "\n")
+                self.project_listbox.tag_bind(
+                    tag, "<Button-1>", lambda event, p=proj, t=tag: select(p, t))
         self.project_listbox.configure(state="disabled")
 
     def _load_selected_project(self):
@@ -3080,8 +3093,18 @@ class MinecraftStructureApp(ctk.CTk):
     def _delete_selected_project(self):
         selection = self._get_selected_project()
         if selection is None:
+            self.status_var.set(self._tr("status_no_project"))
             return
-        shutil.rmtree(selection)
+        from tkinter.messagebox import askyesno
+        if not askyesno(self._tr("delete_project_title"),
+                        self._tr("delete_confirm", name=selection.name, path=selection),
+                        default="no"):
+            return
+        try:
+            shutil.rmtree(selection)
+        except OSError as exc:
+            self.status_var.set(self._tr("delete_project_error", err=exc))
+            return
         self.status_var.set(self._tr("status_project_deleted", name=selection.name))
         self._refresh_projects()
 
@@ -3097,19 +3120,10 @@ class MinecraftStructureApp(ctk.CTk):
             self.status_var.set(self._tr("status_project_exported", dest=dest))
 
     def _get_selected_project(self) -> Optional[Path]:
-        text = self.project_listbox.get("1.0", "end-1c").strip()
-        if not text:
-            return None
-        PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-        projects = sorted(PROJECTS_DIR.iterdir()) if PROJECTS_DIR.exists() else []
-        lines = text.split("\n")
-        for line in lines:
-            line = line.strip()
-            if line and line[0].isdigit():
-                name_part = line.split(". ", 1)[-1]
-                for proj in projects:
-                    if proj.name == name_part:
-                        return proj
+        project = getattr(self, "_selected_project", None)
+        if (project is not None and project.parent == PROJECTS_DIR
+                and not project.is_symlink() and project.is_dir()):
+            return project
         return None
 
     # ═══════════════════════════════════════════════════════════════

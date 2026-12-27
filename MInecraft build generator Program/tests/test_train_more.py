@@ -465,3 +465,21 @@ def test_sync_training_widgets_mirrors_encoder_and_cache():
     assert app.cache["name"] == ENCODER
     assert app.entries["tf_steps"].values == ["4"]     # Schritte des Checkpoints
     assert app.vertical["selected"] is False
+
+
+@pytest.mark.parametrize("resume", [None, "saved"])
+def test_tf_start_dispatches_to_worker(monkeypatch, resume):
+    monkeypatch.setattr(main_app, "threading", SimpleNamespace(Thread=_FakeThread))
+    _FakeThread.started = []
+    app = _start_training_app()
+    app._tf_diffusion_request = lambda: {"use_cached": False, "num_timesteps": 50}
+    app.tf_encoder = _FakeEncoder(ENCODER) if resume is None else None
+    app.tf_progress_bar = _setter()
+    app._tf_diffusion_training_worker = "tf-worker"
+    MinecraftStructureApp._start_tf_diffusion_training(app, resume, {"epochs": 4})
+    assert app.training_running
+    [(worker, (request,))] = _FakeThread.started
+    assert worker == "tf-worker"
+    assert request["continue_from"] == resume
+    assert request["epochs"] == 4
+    assert request["num_timesteps"] == 50

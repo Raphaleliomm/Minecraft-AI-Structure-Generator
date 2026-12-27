@@ -35,8 +35,6 @@ try:
     from pyglet.window import key, mouse
     import ctypes
 
-    import ctypes
-
     # OpenGL 1.x compatibility functions (missing in pyglet 2.x)
     # We load them directly from opengl32.dll to bypass pyglet's missing wrappers
     _gl_dll = ctypes.CDLL("opengl32.dll")

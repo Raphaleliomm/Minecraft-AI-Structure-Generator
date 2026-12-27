@@ -314,3 +314,26 @@ def test_single_pass_keeps_the_old_behaviour():
     assert loss > 0
     assert any(not torch.equal(param.detach(), before[name])
                for name, param in model.named_parameters())
+
+
+@pytest.mark.parametrize("accumulate", [True, False])
+def test_live_encoder_returns_scalar_and_updates_at_batch_boundary(accumulate):
+    from app.diffusion_model import train_transformer_diffusion_step
+
+    model = _transformer_diffusion()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+    batch = _batch()
+    batch["prompt_text"] = ["house"] * B
+
+    def encoder(prompts):
+        assert prompts == batch["prompt_text"]
+        return {"last_hidden_state": batch["hidden_states"],
+                "attention_mask": batch["attention_masks"]}
+
+    before = model.out_proj.weight.detach().clone()
+    loss = train_transformer_diffusion_step(
+        model, batch, encoder, optimizer, torch.device("cpu"),
+        chunk_voxels=5, accumulate=accumulate)
+    assert isinstance(loss, float) and 0 < loss < float("inf")
+    assert model.out_proj.weight.grad is not None
+    assert torch.equal(before, model.out_proj.weight) == accumulate
