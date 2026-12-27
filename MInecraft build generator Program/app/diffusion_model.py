@@ -33,6 +33,23 @@ def clamp_num_steps(num_steps: int | None, num_timesteps: int) -> int:
     return max(1, min(int(num_steps), int(num_timesteps)))
 
 
+def _sampling_schedule(num_steps: int | None, num_timesteps: int):
+    """Yield the trained step and the noise probability for the next input."""
+    count = clamp_num_steps(num_steps, num_timesteps)
+    # Start at the noisiest trained state, even for one prediction.
+    times = [round(i * (num_timesteps - 1) / max(1, count - 1))
+             for i in range(count - 1, -1, -1)]
+    times[0] = num_timesteps - 1
+    for i, t in enumerate(times):
+        yield t, times[i + 1] / num_timesteps if i + 1 < count else 0.0
+
+
+def _next_sample(pred: torch.Tensor, noise: float) -> torch.Tensor:
+    if noise == 0:
+        return pred
+    return pred.masked_fill(torch.rand_like(pred.float()) < noise, 0)
+
+
 class BlockEmbedding(nn.Module):
     def __init__(self, num_blocks: int, d_embed: int):
         super().__init__()
@@ -275,20 +292,15 @@ class VoxelDiffusionModel(nn.Module):
         self.eval()
         device = next(self.parameters()).device
         B = text_ids.shape[0]
-        steps = clamp_num_steps(num_steps, self.num_timesteps)
         GX, GY, GZ = self.grid_size
         x = torch.zeros((B, GX, GY, GZ), dtype=torch.long, device=device)
-        for t in range(steps - 1, -1, -1):
+        for t, noise in _sampling_schedule(num_steps, self.num_timesteps):
             features = self.features(
                 x, torch.full((B,), t, device=device, dtype=torch.long), text_ids)
             pred = sample_denoising_step(
                 self, features, temperature=temperature, top_k=top_k,
                 chunk_voxels=chunk_voxels).reshape(B, GX, GY, GZ)
-            if t > 0:
-                mask = torch.rand_like(pred.float()) < ((t - 1) / steps)
-                x = torch.where(mask, torch.zeros(pred.shape, dtype=torch.long, device=device), pred)
-            else:
-                x = pred
+            x = _next_sample(pred, noise)
             x = torch.clamp(x, 0, self.num_blocks - 1)
         return x
 
@@ -406,30 +418,6 @@ class TransformerDiffusionModel(nn.Module):
         """
         return self.out_proj(self.features(noisy_blocks, timesteps, context, context_mask))
 
-        t_emb = self.time_embed(sinusoidal_embedding(timesteps, self.d_model))
-
-        # Project context if needed
-        context_proj = self.context_proj(context)
-
-        skips = []
-        for down in self.encoder:
-            x, skip = down(x, t_emb, context_proj, context_mask)
-            skips.append(skip)
-        x = self.middle(x, t_emb, context_proj, context_mask)
-        for up in self.decoder:
-            x = up(x, skips.pop(), t_emb, context_proj, context_mask)
-        return self.out_norm(x)
-
-    def forward(
-        self,
-        noisy_blocks: torch.Tensor,
-        timesteps: torch.Tensor,
-        context: torch.Tensor,
-        context_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Logits ``[B, num_blocks, GX, GY, GZ]`` (ungechunkt)."""
-        return self.out_proj(self.features(noisy_blocks, timesteps, context, context_mask))
-
     @torch.no_grad()
     def sample(
         self,
@@ -461,11 +449,10 @@ class TransformerDiffusionModel(nn.Module):
         self.eval()
         device = next(self.parameters()).device
         B = context.shape[0]
-        steps = clamp_num_steps(num_steps, self.num_timesteps)
         GX, GY, GZ = self.grid_size
         x = torch.zeros((B, GX, GY, GZ), dtype=torch.long, device=device)
 
-        for t in range(steps - 1, -1, -1):
+        for t, noise in _sampling_schedule(num_steps, self.num_timesteps):
             features = self.features(
                 x,
                 torch.full((B,), t, device=device, dtype=torch.long),
@@ -475,12 +462,7 @@ class TransformerDiffusionModel(nn.Module):
             pred = sample_denoising_step(
                 self, features, temperature=temperature, top_k=top_k,
                 chunk_voxels=chunk_voxels).reshape(B, GX, GY, GZ)
-            if t > 0:
-                # Match the training noise process (rand < t / num_timesteps).
-                mask = torch.rand_like(pred.float()) < ((t - 1) / self.num_timesteps)
-                x = torch.where(mask, torch.zeros(pred.shape, dtype=torch.long, device=device), pred)
-            else:
-                x = pred
+            x = _next_sample(pred, noise)
             x = torch.clamp(x, 0, self.num_blocks - 1)
         return x
 
@@ -539,7 +521,7 @@ def create_noisy_blocks(
 
 
 def logit_chunk_plan(features: torch.Tensor,
-                     chunk_voxels: int | None = None) -> Tuple[int, int]:
+                     chunk_voxels: int | None = None) -> tuple[int, int]:
     """(Voxel insgesamt, Voxel pro Chunk) fuer eine Merkmalskarte."""
     voxels = 1
     for size in features.shape[2:]:
@@ -775,9 +757,9 @@ def train_transformer_diffusion_step(
                                     chunk_voxels=chunk_voxels, scaler=scaler,
                                     grad_scale=grad_scale)
     if accumulate:
-        return float(loss.detach())
+        return loss
     apply_optimizer_step(model, optimizer, scaler)
-    return float(loss.detach())
+    return loss
 
 
 def train_transformer_diffusion_step_cached(

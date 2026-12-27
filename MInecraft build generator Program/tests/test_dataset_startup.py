@@ -56,7 +56,7 @@ def _write_structure(data_dir, name: str, size: tuple[int, int, int],
     return data_dir / f"{name}.schem"
 
 
-def _write_legacy_schematic(path, size: tuple[int, int, int], blocks: list[int]):
+def _write_legacy_schematic(path, size: tuple[int, int, int], blocks: list[int], add_blocks=None):
     """MCEdit-Format: 'Blocks' ist ein ByteArray, kein Compound mit Palette."""
     root = Compound({
         "Width": Short(size[0]),
@@ -68,6 +68,8 @@ def _write_legacy_schematic(path, size: tuple[int, int, int], blocks: list[int])
         "Entities": List[Compound]([]),
         "TileEntities": List[Compound]([]),
     })
+    if add_blocks is not None:
+        root["AddBlocks"] = ByteArray(add_blocks)
     tmp = path.with_suffix(".nbt")
     File({"": Compound({"Schematic": root})}).save(str(tmp), gzipped=False)
     with open(tmp, "rb") as fin, gzip.open(path, "wb") as fout:
@@ -378,3 +380,31 @@ def test_dataset_reports_construction_progress(tmp_path):
     assert calls, "ohne Rueckmeldung sieht der Aufbau wie ein Haenger aus"
     done, total = calls[-1]
     assert done == total == 3
+
+
+def test_legacy_add_blocks_uses_both_nibbles_and_odd_tail(tmp_path):
+    path = tmp_path / "extended.schematic"
+    _write_legacy_schematic(path, (3, 1, 1), [-1, 2, 1], [-31, 3])
+    assert load_schematic(path).blocks == ["legacy:511", "legacy:3586", "legacy:769"]
+
+
+def test_legacy_add_blocks_rejects_truncation(tmp_path):
+    path = tmp_path / "short.schematic"
+    _write_legacy_schematic(path, (3, 1, 1), [1, 2, 3], [0])
+    with pytest.raises(ValueError, match="AddBlocks"):
+        load_schematic(path)
+
+
+def test_cache_fallback_preserves_weights_only(monkeypatch, tmp_path):
+    from app.hidden_state_cache import _load_cache_file
+    attempts = []
+
+    def fail_load(path, **options):
+        attempts.append(options)
+        raise ValueError("unreadable")
+
+    monkeypatch.setattr(torch, "load", fail_load)
+    with pytest.raises(ValueError, match="unreadable"):
+        _load_cache_file(tmp_path / "cache.pt", mmap=True)
+    assert len(attempts) == 2
+    assert all(call["weights_only"] for call in attempts)

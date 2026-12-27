@@ -180,6 +180,8 @@ TRANSLATIONS = {
     "rename_prompt": {"en": "New name for '{old}':", "de": "Neuer Name fuer '{old}':"},
 
     # --- Delete dialog ---
+    "delete_project_title": {"en": "Delete project", "de": "Projekt löschen"},
+    "delete_project_error": {"en": "Could not delete project ({err})", "de": "Projekt konnte nicht gelöscht werden ({err})"},
     "delete_title": {"en": "Delete Model", "de": "Modell loeschen"},
     "delete_confirm": {"en": "Really delete '{name}'?\n\n{path}", "de": "Wirklich '{name}' loeschen?\n\n{path}"},
 

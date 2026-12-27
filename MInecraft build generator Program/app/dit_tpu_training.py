@@ -107,7 +107,7 @@ def run(source_root, input_root="/kaggle/input", output_root="/kaggle/working",
     output_root.mkdir(parents=True, exist_ok=True)
     resume = source_root / "resume"
     checkpoint = (None if from_scratch else
-                  torch.load(resume / "model.pt", map_location="cpu", weights_only=False))
+                  torch.load(resume / "model.pt", map_location="cpu", weights_only=True))
     grid = (32, 32, 32) if from_scratch else tuple(checkpoint["grid_size"])
     dataset = MultiSourceSchematicDataset(
         [str(input_root)], target_size=grid, max_voxels=400000,

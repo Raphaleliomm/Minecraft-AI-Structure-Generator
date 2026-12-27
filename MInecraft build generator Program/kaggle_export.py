@@ -719,8 +719,8 @@ def _build_tf_diffusion_model_code(channels, ch_mult, d_model, ca_heads, encoder
         import_line = "from transformers import T5EncoderModel, AutoTokenizer\n"
         model_load_line = "encoder = T5EncoderModel.from_pretrained(encoder_name, torch_dtype=torch.float16, low_cpu_mem_usage=True)\n"
     else:
-        import_line = "from transformers import AutoModelForCausalLM, AutoTokenizer\n"
-        model_load_line = "encoder = AutoModelForCausalLM.from_pretrained(encoder_name, torch_dtype=torch.float16, low_cpu_mem_usage=True)\n"
+        import_line = "from transformers import AutoModel, AutoTokenizer\n"
+        model_load_line = "encoder = AutoModel.from_pretrained(encoder_name, torch_dtype=torch.float16, low_cpu_mem_usage=True)\n"
     return (
         "# Create model\n"
         "from app.diffusion_model import TransformerDiffusionModel, train_transformer_diffusion_step\n"
@@ -776,8 +776,8 @@ def _build_tf_diffusion_train_code(air_weight, encoder_name="Phi-3.5-mini", cont
         )
     else:
         context_extract = (
-            "                outputs = encoder(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True)\n"
-            "                context = outputs.hidden_states[-1].to(dtype=next(model.parameters()).dtype)\n"
+            "                outputs = encoder(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=False, use_cache=False)\n"
+            "                context = outputs.last_hidden_state.to(dtype=next(model.parameters()).dtype)\n"
         )
     return (
         "# Training Loop\n"

@@ -42,7 +42,6 @@ def _load_cache_file(data_path: Path, mmap: bool = True) -> Dict:
       1. ``mmap=True`` + ``weights_only=True`` (kein RAM-Kopie, schnellster Weg)
       2. ``map_location="cpu"`` + ``weights_only=True`` (z.B. auf Dateisystemen
          ohne mmap-Unterstuetzung)
-      3. klassisches ``torch.load`` (alte Caches mit eigenen Objekten)
 
     Die mmap-Variante ist nur lesbar genutzt: das Dataset schneidet Zeilen
     heraus und der Collate stapelt sie in neue Tensoren, es wird nie in den
@@ -53,11 +52,7 @@ def _load_cache_file(data_path: Path, mmap: bool = True) -> Dict:
             return torch.load(data_path, mmap=True, weights_only=True)
         except Exception as exc:  # noqa: BLE001 - jeder Fehler -> Fallback
             logger.info("mmap-Laden nicht moeglich (%s) - lade normal", exc)
-    try:
-        return torch.load(data_path, map_location="cpu", weights_only=True)
-    except Exception as exc:  # noqa: BLE001 - z.B. alter Pickle-Inhalt
-        logger.info("weights_only-Laden nicht moeglich (%s) - lade klassisch", exc)
-        return torch.load(data_path, map_location="cpu")
+    return torch.load(data_path, map_location="cpu", weights_only=True)
 
 
 def cache_key(encoder_name: str) -> str:

@@ -417,3 +417,30 @@ def test_generate_worker_reports_hopeless_vram_instead_of_crashing(monkeypatch):
     assert not called
     assert app.failed and "VRAM zu klein fuer die Generierung" in app.failed[0]
     assert "VRAM zu klein" in app.status_var.text
+
+
+def test_short_samplers_cover_training_range_and_use_next_noise_level(monkeypatch):
+    import app.diffusion_model as diffusion
+
+    text = torch.randint(0, 11, (BATCH, PROMPT_LEN))
+    context = torch.randn(BATCH, PROMPT_LEN, CONTEXT_DIM)
+    for model, condition in [(_diffusion_model(), text), (_tf_diffusion_model(), context)]:
+        model.num_timesteps = 11
+        seen = []
+
+        def features(x, t, *args):
+            seen.append((t.tolist(), x.clone()))
+            return x
+
+        monkeypatch.setattr(model, "features", features)
+        monkeypatch.setattr(diffusion, "sample_denoising_step",
+                            lambda model, x, **kwargs: torch.ones_like(x))
+        monkeypatch.setattr(torch, "rand_like", lambda x: torch.full_like(x, 0.4))
+        out = model.sample(condition, num_steps=3)
+        assert [ts for ts, x in seen] == [[10] * BATCH, [5] * BATCH, [0] * BATCH]
+        # Draw 0.4 falls below 5/11 but above 0/11.
+        assert not seen[1][1].any()
+        assert seen[2][1].all() and out.all()
+        seen.clear()
+        assert model.sample(condition, num_steps=1).all()
+        assert [ts for ts, x in seen] == [[10] * BATCH]
